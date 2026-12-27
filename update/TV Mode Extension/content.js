@@ -1553,9 +1553,41 @@
     const playingNow = () => { const b = document.querySelector('[data-testid="control-button-playpause"]'); return !!b && /pause/i.test(b.getAttribute('aria-label') || ''); };
     const songNow = () => { const w = document.querySelector('[data-testid="now-playing-widget"]'); return ((w && w.getAttribute('aria-label')) || document.title || '').replace(/^Now playing:\s*/i, '').trim(); };
     // one song at a time: a new request while one is loading waits (the newest wins), and it only says "playing" once it really is
+    // Spotify Connect: move what's playing to another device (the TV) - "q||device=tv"
+    async function toDevice(want) {
+      // want = 'tv' or the TV's own name in plain words (e.g. "Living Room"); compare letters and digits only
+      const flat = (t) => (t || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+      const name = want === 'tv' ? '' : flat(want);
+      const isTv = (t) => (name && flat(t).indexOf(name) >= 0) || /\b(tv|tcl|android tv|google tv|smart tv)\b/i.test(t);
+      send('pagelog?m=' + encodeURIComponent('spotify: moving playback to ' + (want || 'tv')));
+      const btn = document.querySelector('[data-testid="control-button-connect-device"], button[aria-label*="Connect to a device" i], button[aria-label*="Devices" i]');
+      if (!btn) { send('pagelog?m=' + encodeURIComponent('spotify: no connect-to-device button')); return false; }
+      btn.click();
+      const t0 = Date.now();
+      while (Date.now() - t0 < 6000) {
+        await sleep(400);
+        const items = [...document.querySelectorAll('[role="dialog"] button, [data-testid*="device" i] button, [data-testid*="device-picker" i] [role="button"], [data-testid*="device" i] li, [role="menu"] [role="menuitem"]')];
+        const hit = items.find((e) => { const t = (e.innerText || e.getAttribute('aria-label') || '').trim(); return t && isTv(t) && !/this (web )?browser|this computer/i.test(t); });
+        if (hit) {
+          hit.click(); await sleep(2500);
+          const bar = document.querySelector('[data-testid="connect-device-banner"], [data-testid*="playing-on" i], [aria-label*="Playing on" i]');
+          send('pagelog?m=' + encodeURIComponent('spotify: moved playback to ' + (hit.innerText || '').split('\n')[0] + (bar ? ' (confirmed)' : '')));
+          try { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) { }
+          send('spdev?ok=1&d=' + encodeURIComponent((hit.innerText || '').split('\n')[0]));
+          return true;
+        }
+      }
+      const seen = [...document.querySelectorAll('[role="dialog"], [data-testid*="device" i]')].map((e) => (e.innerText || '').replace(/\s+/g, ' ').slice(0, 200)).join(' || ');
+      send('pagelog?m=' + encodeURIComponent('spotify: no TV in the device list. saw: ' + seen));
+      send('spdev?ok=0');
+      try { btn.click(); } catch (e) { }
+      return false;
+    }
     async function runNext() {
       if (busy || !waiting) return;
-      const r = waiting; waiting = null; busy = true;
+      let r = waiting; waiting = null; busy = true;
+      let dev = ''; const dm = /\|\|device=(.+)$/.exec(r); if (dm) { dev = dm[1]; r = r.slice(0, dm.index); }
+      if (r === '__device') { try { await toDevice(dev); } catch (e) { } busy = false; if (waiting) runNext(); return; }
       const before = songNow();
       let ok = false;
       try { ok = await spPlay(r); } catch (e) { ok = false; }
@@ -1565,6 +1597,7 @@
         if (!good && playingNow()) good = true;          // same song asked again: it's playing
         if (!good) send('pagelog?m=' + encodeURIComponent('spotify: clicked play but nothing started. button=' + ((document.querySelector('[data-testid="control-button-playpause"]') || {}).getAttribute ? document.querySelector('[data-testid="control-button-playpause"]').getAttribute('aria-label') : 'none') + ' title=' + document.title));
         if (good) send('spok?t=' + encodeURIComponent(songNow()) + '&q=' + encodeURIComponent(r)); else send('spfail?q=' + encodeURIComponent(r));
+        if (good && dev) { try { await toDevice(dev); } catch (e) { send('spdev?ok=0'); } }
       } else send('spfail?q=' + encodeURIComponent(r));
       send('nowart?u=&t=');
       busy = false;

@@ -3587,6 +3587,21 @@ while ($true) {
             }
             catch (Exception ex) { Log.Write("phone: couldn't get a voice clip - " + ex.Message); return null; }
         }
+        // one piece of a video from his phone (up to ~10 MB each)
+        public static byte[] DownloadPiece(string url)
+        {
+            if (!(url.StartsWith(Relay + "file/") || url.StartsWith(FileBackup + "file/")) || url.Length > 200) return null;
+            for (int tr = 0; tr < 3; tr++)
+            {
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                    using (WebClient wc = new WebClient()) { byte[] b = wc.DownloadData(url); return b.Length > 16000000 ? null : DecBytes(b); }
+                }
+                catch (Exception ex) { Log.Write("phone: video piece " + (tr + 1) + " - " + ex.Message); Thread.Sleep(1500); }
+            }
+            return null;
+        }
         // encrypted file -> the relay; returns its address (or null)
         public static string Upload(byte[] data)
         {
@@ -5902,6 +5917,7 @@ while ($true) {
             {
                 string msg = ex.Message; try { using (StreamReader sr = new StreamReader(ex.Response.GetResponseStream())) msg = sr.ReadToEnd(); } catch (Exception) { }
                 Log.Write("phone: call failed - " + msg);
+                if (msg.Contains("trial accounts")) Settings.Set("calltrial", DateTime.Now.ToString("yyyy-MM-dd"));
                 if (msg.Contains("trial accounts")) return "ERR Your Twilio account is still a free trial, and trial accounts only allow Twilio's sample calls. Once you upgrade it on twilio.com, I can call you.";
                 return "ERR " + Regex.Match(msg, "\"message\"\\s*:\\s*\"([^\"]+)").Groups[1].Value;
             }
@@ -6471,7 +6487,7 @@ while ($true) {
     // The update site holds version.txt ("version=1.0.1", "notes=..." lines), files.txt (one path per line) and those files.
     static class Updates
     {
-        public const string Version = "1.3.6";
+        public const string Version = "1.3.7";
         public const string DefaultSite = "https://raw.githubusercontent.com/Rxzinlol/Klyne/main/update/";        // the update site (Aaron's GitHub)
         public static string Site { get { string u = Settings.Get("updatesite", DefaultSite).Trim(); return u.Length == 0 || u.EndsWith("/") ? u : u + "/"; } }
         public static volatile bool Available; public static string LatestVersion = "", Notes = "";
@@ -7117,6 +7133,68 @@ while ($true) {
             catch (Exception ex) { Log.Write("settings save: " + ex.Message); }
         }
     }
+
+    // =================================================================== jobs that didn't work: kept in job-failures.txt so he can ask, and the nightly study fixes them
+    //JOBFAILS-BEGIN
+    static class JobFails
+    {
+        static readonly object lk = new object();
+        public static string FilePath { get { return Path.Combine(Log.Dir, "job-failures.txt"); } }
+        public static void Add(string kind, string goal, string why)
+        {
+            try
+            {
+                string line = DateTime.Now.ToString("s") + "\t" + kind + "\t" + Short(goal) + "\t" + Clip(why, 160);
+                lock (lk)
+                {
+                    List<string> all = new List<string>();
+                    if (File.Exists(FilePath)) all.AddRange(File.ReadAllLines(FilePath));
+                    all.Add(line);
+                    if (all.Count > 200) all.RemoveRange(0, all.Count - 200);
+                    File.WriteAllLines(FilePath, all.ToArray());
+                }
+            }
+            catch (Exception ex) { Log.Write("job failures: " + ex.Message); }
+        }
+        static string Clip(string s, int max)
+        {
+            s = Regex.Replace(s ?? "", "\\s+", " ").Trim();
+            return s.Length > max ? s.Substring(0, max).Trim() : s;
+        }
+        // a job's goal can be a page of instructions: keep just what it was about
+        public static string Short(string goal)
+        {
+            goal = goal ?? "";
+            Match m = Regex.Match(goal, "^In the (\\S+) app on the TV, [^\"]*\"([^\"]+)\"");
+            if (m.Success) return "play " + m.Groups[2].Value + " on " + m.Groups[1].Value + " on the TV";
+            if (goal.StartsWith("NIGHTLY SELF-STUDY")) return "the nightly self-study";
+            return Clip(goal.Split('\n')[0], 80);
+        }
+        // "what did you fail at?" - the last day's, newest first; null when there's nothing
+        public static string Spoken()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return null;
+                string[] all; lock (lk) all = File.ReadAllLines(FilePath);
+                List<string> said = new List<string>(); List<string> seen = new List<string>(); int n = 0;
+                for (int i = all.Length - 1; i >= 0; i--)
+                {
+                    string[] f = all[i].Split('\t'); DateTime at;
+                    if (f.Length < 4 || !DateTime.TryParse(f[0], out at)) continue;
+                    if ((DateTime.Now - at).TotalHours > 24) break;
+                    if (seen.Contains(f[2])) continue;
+                    seen.Add(f[2]); n++;
+                    if (said.Count < 3) said.Add(f[2] + ", at " + at.ToString("h:mm tt"));
+                }
+                if (n == 0) return null;
+                return (n == 1 ? "One job didn't work in the last day: " : n + " jobs didn't work in the last day. The latest: ") + string.Join("; ", said.ToArray());
+            }
+            catch (Exception ex) { Log.Write("job failures: " + ex.Message); return null; }
+        }
+        public const string Ask = "^(what|which)( jobs?| tasks?| things?)? (did you fail( at| to do)?|failed|didn'?t work)( today| tonight| last night| lately| recently)?$|^did (any|anything)( jobs?| tasks?)? fail(ed)?( today| tonight| last night| lately| recently)?$";
+    }
+    //JOBFAILS-END
 
     // =================================================================== soft console sounds (made in code, played from memory - no files, almost free)
     static class Sfx
@@ -9446,6 +9524,7 @@ Write-Output 'FILES OK'
         static volatile int geminiBusyUntil; static volatile bool geminiMainBusy;
         public static bool GeminiOnBackup { get { return geminiMainBusy && Environment.TickCount - geminiBusyUntil < 0; } }
         public static string GeminiProblem = "";
+        static volatile bool geminiDayOut;
         static string CallGemini(string system, string user, int maxTokens, int timeout, string jpegB64)
         {
             string k = GeminiKey(); if (k == null) return null;
@@ -9467,8 +9546,9 @@ Write-Output 'FILES OK'
                     return r;
                 }
                 if (!busy) return null;
-                geminiBusyUntil = Environment.TickCount + 300000; geminiMainBusy = true;
-                Log.Write("gemini: " + main + " is busy - using the lite model for 5 minutes");
+                int mins = geminiDayOut ? 60 : 5;
+                geminiBusyUntil = Environment.TickCount + mins * 60000; geminiMainBusy = true;
+                Log.Write("gemini: " + main + (geminiDayOut ? " is out of free requests for the day" : " is busy") + " - using the lite model for " + mins + " minutes");
             }
             string lite = Settings.Get("geminilite", "gemini-3.5-flash-lite");
             string a = GeminiPost(k, lite, system, user, maxTokens, Math.Min(timeout, 20000), jpegB64, out busy);
@@ -9478,7 +9558,7 @@ Write-Output 'FILES OK'
         // one request to one model; busy = worth asking another model (overloaded, out of requests, too slow)
         static string GeminiPost(string k, string model, string system, string user, int maxTokens, int timeout, string jpegB64, out bool busy)
         {
-            busy = false;
+            busy = false; geminiDayOut = false;
             try
             {
                 ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
@@ -9506,6 +9586,7 @@ Write-Output 'FILES OK'
                 HttpWebResponse hr = wex.Response as HttpWebResponse;
                 int code = hr != null ? (int)hr.StatusCode : 0;
                 busy = code == 429 || code >= 500 || wex.Status == WebExceptionStatus.Timeout;
+                geminiDayOut = code == 429 && why.Contains("PerDay");
                 GeminiProblem = code == 429 ? "out of free requests for now" : code >= 500 ? "Google's servers are busy" : wex.Status == WebExceptionStatus.Timeout ? "it timed out" : code == 400 || code == 403 ? "the key was refused" : "no connection";
                 Log.Write("gemini (" + model + "): " + Regex.Replace(why.Length > 160 ? why.Substring(0, 160) : why, "\\s+", " "));
                 if (code == 400 && why.Contains("thinking")) { Settings.Set("geminithink", "default"); Log.Write("gemini: this model doesn't take the thinking setting - turned it off"); }
@@ -9839,14 +9920,14 @@ Write-Output 'FILES OK'
                     "Actions: watch, play_music, open (target = an app, game or PC program), close (target, or empty for the current app), " +
                     "close_all, search (query = what to find, target = which app or empty), home, back, " +
                     "seek (count = seconds to skip in the video they're watching: positive = forward, negative = back; \"skip 10 minutes\" = 600, \"go back a bit\" = -30, \"skip the intro\" = 90), seek_to (count = the exact time in seconds to jump to, \"go to 1 hour 20\" = 4800), " +
-                    "pause_music / resume_music (ONLY the Spotify music - \"pause the music\", \"stop the song\", \"I can still hear the music\"), pause_video / play_video (ONLY the show, movie or video in the app they're in), play_pause, next, previous, volume_up, volume_down (count = percent to change, default 10), volume_set (query = exact percent 0-100), mute, " +
+                    "pause_music / resume_music (ONLY the Spotify music - \"pause the music\", \"stop the song\", \"I can still hear the music\"), pause_video / play_video (ONLY the show, movie or video in the app they're in; a correction like \"I meant on the TV\" right after a pause, resume or volume change means do that SAME thing with the tv action - never start the song or show again), play_pause, next, previous, volume_up, volume_down (count = percent to change, default 10), volume_set (query = exact percent 0-100), mute, " +
                     "scroll_up, scroll_down, up, down, left, right (count), select, fullscreen, keyboard, type (query = text), theme (target = theme name), sleep, restart, shutdown, desktop, time, " +
                     "answer (query = a friendly, spoken answer in 1-3 short sentences, for any question: movies, shows, actors, sports, facts, advice), " +
                     "recommend (they want something to watch), " +
                     "PC control (not while gaming): web_search (query = what to Google, opens Chrome), open_url (query = a full https address), " +
                     "press (query = a key or shortcut like ctrl+t, alt+tab, win+d, enter, escape, f5), type (query = text to type where the cursor is), " +
                     "lights (their Govee LED strip: query = on, off, a brightness as JUST the number 1-100 exactly as he said it (30 percent -> 30, never 3), a color name, or R G B numbers for any color/mood you choose), " +
-                    "timer (count = seconds, query = what it's for or empty), remind (query = what to remind them about, target = when: a clock time like 19:30 or 7:00 am, or tomorrow 9:00; or count = minutes from now), alarm (target = clock time like 07:00), cancel_timers, timers (what's set), " +
+                    "timer (count = seconds, query = what it's for or empty), remind (query = what to remind them about, target = when: a clock time like 19:30 or 7:00 am, or tomorrow 9:00; or count = minutes from now), later (DO something later instead of reminding: \"turn off the TV in 30 minutes\", \"pause the music at 11\" - query = the command in his words without the time, e.g. \"turn off the tv\"; target/count = when, same as remind), alarm (target = clock time like 07:00), cancel_timers, timers (what's set), " +
                     "weather (they ask about weather, temperature, rain, what to wear), " +
                     "fix_pc (query = the problem in clear words: when something on the PC is broken or misbehaving - sound, mic, Wi-Fi/internet, Bluetooth, a driver, slow PC, a program that won't open, display, game crashes, Windows errors. You think hard: diagnose first, explain the cause, fix after " + Me.Name + "'s yes, check it worked, try another way if not), " +
                     "fix_app (also for \"fix yourself\", \"teach yourself to ...\", \"learn how to ...\", \"figure out how to ...\", \"you messed that up, fix it\", \"that didn't work, fix it\" - he wants YOU fixed: Claude reads your log and code, fixes it and rebuilds you after his yes. query = the problem in clear words: when something in Klyne itself or in how YOU (Jarvis) behave is wrong or should change - a button or menu doing the wrong thing, a glitch in the app, a feature to add or change in the launcher. You read your own code and log, propose a change, and rebuild yourself after " + Me.Name + "'s yes), " +
@@ -9860,7 +9941,7 @@ Write-Output 'FILES OK'
                     "jarvis_volume (query = a number 5-100, or quieter / louder / normal: how loud YOUR voice is - \"talk quieter\", \"you're too loud\", \"Jarvis volume 20\" - not the PC or TV volume), " +
                     "play_music with 'background music' or '<song/artist/playlist> in the background' in the query = Spotify starts hidden and Klyne stays on screen with the song on the home screen (use it when he wants music on while he does other stuff), " +
                     "tiktok_upload (query = which video, empty = his newest finished one: posts a video Jarvis made to his TikTok - Jarvis reads the caption and only posts after he says yes), " +
-                    "make_anime (\"one of my ideas\" / \"the idea from before\" / \"the first idea\" = today's trending ideas list - keep those words in the query, don't ask what the idea is; also for animated FORTNITE videos - keep the word Fortnite in the query; query = his idea with every detail - story, characters, style, length, TikTok or YouTube: MAKES a new original anime-style video on his PC; it's only uploaded after he says yes), " +
+                    "make_anime (ANY animation request - \"animate ...\", \"make an animation / animated video of ...\", anime, explainer, motion graphics, 3D; \"one of my ideas\" / \"the idea from before\" / \"the first idea\" = today's trending ideas list - keep those words in the query, don't ask what the idea is; also for animated FORTNITE videos - keep the word Fortnite in the query; query = his idea with every detail - story, characters, style, length, TikTok or YouTube: MAKES a new original anime-style video on his PC; it's only uploaded after he says yes), " +
                     "edit_video (query = the whole editing job in his words with every detail - which video (his latest recording/clip/download, a file name, a YouTube link), what to do (cut it down, make a TikTok/Short 9:16, captions, music, zoom, speed, remove silences, best moments, thumbnail), length, style: EDITS a video for TikTok or YouTube on his PC; never posts it), " +
                     "live (starts LIVE MODE: a real-time voice conversation with you through Gemini Live - instant replies, he can interrupt you, you see his screen; for \"go live\", \"live mode\", \"real time mode\", \"let's just talk\"), " +
                     "show_work (opens the real files a background job made so far - frames, renders, the video - on his second monitor: \"show me what you're working on\", \"put the video on my second monitor\", \"let me see it\"), " +
@@ -9871,7 +9952,7 @@ Write-Output 'FILES OK'
                     "pair_controller (pairs his PS5 DualSense controller over Bluetooth - he holds Create + PS; after that the PS button connects it by itself), " +
                     "scene (target = movie, sleep, leave, morning or gaming: several things at once - movie = lights down + TV on; sleep = pause, TV off, lights off; leave = music off, TV off, lights off; morning = lights up + briefing; gaming = gaming lights), " +
                     "tv_do (query = anything to do ON THE TV's screen that needs looking at it - picking an episode, changing a TV setting, subtitles, finding something in a TV app: you see the TV and press its remote buttons step by step), " +
-                    "tv_play (query = the video / song / show WITH any season/episode in his words, e.g. \"Stranger Things season 4 last episode\", target = the TV app: youtube (default), netflix, disney, etc.: plays it on the TV's OWN apps - turns the TV on if needed. YouTube and Netflix: finds the exact video/episode and plays it on the TV on his " + Me.Name + " profile. Other apps: opens the app only), " +
+                    "tv_play (if the TV is showing the PC right now, \"on my TV\" means on the PC - use watch instead; query = the video / song / show WITH any season/episode in his words, e.g. \"Stranger Things season 4 last episode\", target = the TV app: youtube (default), netflix, disney, etc.: plays it on the TV's OWN apps - turns the TV on if needed. YouTube and Netflix: finds the exact video/episode and plays it on the TV on his " + Me.Name + " profile. Other apps: opens the app only), " +
                     "pc_on_tv (" + (Settings.Get("tvpcinput", "").Length == 0 ? "NOT SET UP - the PC isn't connected to the TV yet, so only use this if " + Me.Name + " asks for it by name; " : "") + "query = on: turns the TV on, switches it to the PC's HDMI and moves Klyne onto the TV, so everything on the PC shows on the TV; query = off: Klyne back on his monitor. Use it for \"put my PC on the TV\", \"switch the TV to my computer\", and whenever he wants something on the TV that needs the PC: a specific season/episode, his Netflix profile, a website, a game - then do that on the PC as usual in the same plan), " +
                     "connect_device (query = the device in " + Me.Name + "'s words, e.g. \"my Roku\", \"my PS5\", \"my Ring doorbell\", \"my Samsung soundbar\": when he wants you to control a device you can't control yet - you research how, download and install what's needed, write yourself a helper, test it and learn to use it; ask him only for what needs him, like a code on the device's screen), " +
                     "device (query = the connected device's name, target = the command and any values, from the list: " + Devices.Summary() + "), " +
@@ -11886,7 +11967,7 @@ Write-Output 'FILES OK'
             using (OpenFileDialog od = new OpenFileDialog())
             {
                 od.Title = "Show Jarvis a picture or file"; od.Multiselect = true;
-                od.Filter = "Pictures and files|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.txt;*.md;*.log;*.csv;*.json;*.cs;*.py;*.js;*.html;*.pdf;*.docx|All files|*.*";
+                od.Filter = "Pictures, videos and files|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.mp4;*.mov;*.m4v;*.webm;*.mkv;*.txt;*.md;*.log;*.csv;*.json;*.cs;*.py;*.js;*.html;*.pdf;*.docx|All files|*.*";
                 try { od.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures); } catch (Exception) { }
                 if (od.ShowDialog(this) == DialogResult.OK) foreach (string f in od.FileNames) AddFile(f);
             }
@@ -13761,6 +13842,13 @@ Write-Output 'FILES OK'
             base.OnKeyPress(e);
             char ch = e.KeyChar;
             if (voiceOn) return;
+            if (ch >= ' ' && osk != null && osk.Visible && !oskSearch && ctl.Mode != 0)
+            {
+                // Klyne had the focus, so the key didn't reach the page: show it in the box and send it to the app
+                FocusAppNow();
+                if (Win.GetForegroundWindow() != Handle) { osk.Model.Text.Append(ch); osk.Model.Out.Type(ch.ToString()); osk.Redraw(); }
+                e.Handled = true; return;
+            }
             if (ch < ' ' || !(ctl.Mode == 0 || (ctl.Mode == 3 && oskSearch))) return;
             if (ctl.Mode == 0) OpenSearch();
             if (ctl.Mode == 3 && oskSearch && osk != null)
@@ -13943,6 +14031,7 @@ Write-Output 'FILES OK'
         void Uncollapse() { lastInputAt = Environment.TickCount; if (view != null && view.Collapsed) { view.Collapsed = false; Invalidate(); } }
         void Act(string n)
         {
+            padTouchAt = Environment.TickCount;
             if (n == "__KBM") { SetKbm(true); return; }
             if (n == "__CHATFOCUS") { if (chat != null && chat.Visible) { chat.Activate(); try { Win.Force(chat.Handle); } catch (Exception) { } chat.FocusBox(); } return; }
             Uncollapse();
@@ -14139,6 +14228,8 @@ Write-Output 'FILES OK'
                 else if (path.StartsWith("/appclose")) { if (current >= 0 && (ctl.Mode == 2 || ctl.Mode == 3)) { string nm = services[current].Name; CloseApp(current); ShowMenu(); ShowToast(nm + " closed"); } }
                 else if (path.StartsWith("/spplaylists")) { string pl = Q(path, "l"); if (pl != spPlaylists) { spPlaylists = pl; Settings.Set("spplaylists", pl); } }
                 else if (path.StartsWith("/spfail")) { musicAskedAt = 0; Say("I couldn't find " + Q(path, "q") + " on Spotify"); }
+                else if (path.StartsWith("/spdev")) { spDevResult = Q(path, "ok") == "1" ? 1 : 0; Log.Write("spotify: move to the TV -> " + (spDevResult == 1 ? "OK (" + Q(path, "d") + ")" : "no TV in Spotify's device list")); }
+                else if (path.StartsWith("/spok") && Environment.TickCount - spTvUntil < 0) { musicAskedAt = 0; spTvSong = Regex.Replace(Q(path, "t"), "\\s*[\u2022|]\\s*", " by ").Trim(); Log.Write("spotify: playing for the TV - " + Q(path, "t")); }
                 else if (path.StartsWith("/spok")) { musicAskedAt = 0; string st = Regex.Replace(Q(path, "t"), "\\s*[\u2022|]\\s*", " by ").Trim(); Say("Playing  -  " + (st.Length > 2 ? st : Q(path, "q"))); }
                 else if (path.StartsWith("/watching")) { Watched(Q(path, "h"), Q(path, "t")); }
                 else if (path.StartsWith("/hello")) { if (!extLogged) { extLogged = true; Log.Write("TV Mode extension connected"); } extSeen = true; }
@@ -14995,7 +15086,7 @@ Write-Output 'FILES OK'
                 {
                     TvEye.Shell("am start -a android.intent.action.VIEW -d content://android.media.tv/passthrough/" + id, 8000);
                     Thread.Sleep(2500);
-                    if (TvEye.FrontApp() != "com.gathin.tvhome") { Log.Write("tv: switched to HDMI " + n); return true; }
+                    if (TvEye.FrontApp() != "com.gathin.tvhome") { Log.Write("tv: switched to HDMI " + n); tvOnPc = Settings.Get("tvpcinput", "") == n.ToString(); tvLastApp = "com.tcl.tv"; return true; }
                 }
                 Log.Write("tv: HDMI " + n + " didn't stay on screen");
                 return false;
@@ -15097,12 +15188,22 @@ Write-Output 'FILES OK'
                 if (ip.Length == 0) { Post(delegate { Say("I can't find your TV on the network. Is it on the same Wi-Fi?"); }); return; }
                 string r = TvRun(ip + " " + a2, a2 == "on" || a2 == "power" ? 50000 : 15000);
                 Log.Write("tv: " + a2 + " -> " + r);
+                if (r.Contains("not reachable") && a2 == "on" && TvEye.Ready)
+                {
+                    if (!TvAwake()) { TvEye.Keys("WAKEUP"); Thread.Sleep(1500); }
+                    if (TvAwake()) { r = "OK on=True"; tvOnAt = Environment.TickCount; Log.Write("tv: on via the debugging link"); }
+                }
+                if (r.Contains("not reachable") && a2 == "on")
+                {
+                    // right after Klyne restarts (or a Wi-Fi hiccup) the TV can be on but not answering yet: try again before saying anything
+                    Thread.Sleep(6000); r = TvRun(ip + " " + a2, 30000); Log.Write("tv: on (second try) -> " + r);
+                }
                 Post(delegate
                 {
                     if (r.StartsWith("OK on=") || (r.StartsWith("OK") && a2 == "status")) { Match st = Regex.Match(r, "on=(\\w+) app=(\\S+) volume=(\\S+)"); Answer(st.Success ? "The TV is " + (st.Groups[1].Value == "True" ? "on" : "off") + (st.Groups[2].Value != "None" ? ", in " + TvAppName(st.Groups[2].Value) : "") + ", volume " + st.Groups[3].Value : r.Substring(3)); }
                     else if (r.StartsWith("OK")) { if (sp.Length > 0 && Environment.TickCount - tvAiSaidAt > 20000) Say(sp); }      // Jarvis already said it his way: once is enough
                     else if (r.Contains("not paired")) Say("I need to pair with your TV first. Say pair with my TV");
-                    else if (r.Contains("not reachable")) Say(a2 == "on" ? "Your TV didn't wake up. Turn on Network standby in the TV's settings so I can switch it on" : "Your TV isn't answering right now");
+                    else if (r.Contains("not reachable")) Say(a2 == "on" ? "I can't reach your TV over Wi-Fi right now. If it's already on, ask me again in a few seconds - if it's off, the remote's power button will do it" : "I can't reach your TV over Wi-Fi right now - try again in a few seconds");
                     else Say("The TV didn't do it: " + r.Replace("ERR ", ""));
                 });
             }) { IsBackground = true }.Start();
@@ -15394,7 +15495,7 @@ Write-Output 'FILES OK'
         void MakeAnime(string idea)
         {
             idea = (idea ?? "").Trim();
-            if (Regex.IsMatch(idea, "(?i)\\b(my|the|your|today'?s|those|these) (video )?ideas?\\b|idea (from )?(before|earlier)|\\bone of (my|the|your|those) ideas|the (first|second|third|top|best) (one|idea)") && NewestIdeas() != null)
+            if (!idea.Contains("USE THIS SCRIPT") && Regex.IsMatch(idea, "(?i)\\b(my|the|your|today'?s|those|these) (video )?ideas?\\b|idea (from )?(before|earlier)|\\bone of (my|the|your|those) ideas|the (first|second|third|top|best) (one|idea)") && NewestIdeas() != null)
             {
                 string f = NewestIdeas(); List<string> t = IdeaTitles(f);
                 Match nm = Regex.Match(idea.ToLowerInvariant(), "\\b(first|top|best|second|third|1|2|3)\\b");
@@ -15417,7 +15518,7 @@ Write-Output 'FILES OK'
             if (idea.Length == 0) { Say("What should the anime be about?"); return; }
             if (gameMode || GameStillRunning()) { Say("I'll make it after your game"); return; }
             string outDir = Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Jarvis Edits"), "Anime");
-            if (Regex.IsMatch(idea, "(?i)fortnite"))
+            if (Regex.IsMatch(idea.Split('\n')[0], "(?i)fortnite"))
             {
                 string ft = "MAKE AN ANIMATED FORTNITE VIDEO for " + Me.Name + " (he said: \"" + idea + "\"). " +
                     "First read " + Path.Combine(StudyDir, "fortnite-animation-playbook.md") + " (and the newest animation-research-*.md) - it has the current best workflow (Fortnite Replay Mode, UEFN / Unreal Engine Sequencer, editing) and Epic's Fan Content Policy rules; follow them exactly. " +
@@ -15426,18 +15527,22 @@ Write-Output 'FILES OK'
                     "" + TikTokRule + " If you can't finish, say what's missing in one sentence.";
                 Log.Write("fortnite animation: " + idea);
                 Say("Bet. Working on your Fortnite video - if I need you to record something in game I'll tell you exactly what");
-                quietClaude = true; ClaudeHelp(ft, "auto"); return;
+                quietClaude = true; ClaudeHelp(ft, "auto"); OpenWhenReady(outDir, "your Fortnite video"); return;
             }
-            string task = "MAKE AN ANIME VIDEO for " + Me.Name + " (he said: \"" + idea + "\"). " +
+            string tools = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AnimationTools");
+            string task = (Regex.IsMatch(idea, "(?i)\\banime\\b") ? "MAKE AN ANIME VIDEO" : "MAKE AN ANIMATED VIDEO") + " for " + Me.Name + " (he said: \"" + idea + "\"). " +
+                "Animation tools already installed on this PC: Motion Canvas (+ Matter.js physics) project in " + tools + "\\my-animation, Manim (pip), Blender, ffmpeg - use whichever fits best (Motion Canvas for explainers/motion graphics/text, Manim for math/diagrams, Blender for 3D, the anime playbook for anime). " +
                 "First read the playbook " + Path.Combine(StudyDir, "anime-playbook.md") + " (and the newest anime-research-*.md there) - it says which tools and steps work best right now; if it's missing, research the best free way yourself. " +
                 "Make an ORIGINAL anime-style short (default: 9:16 vertical, 30-60 s, for TikTok/YouTube Shorts unless he said otherwise): write a short script/storyboard, make the art (free/local tools from the playbook - this PC has an NVIDIA GPU; the 'hyperframes' Claude skill is installed for motion graphics and title cards), " +
                 "add motion (pans, zooms, parallax, transitions), voice or text captions, and sound effects/music only from royalty-free sources. NEVER use copyrighted characters, logos or music (no Naruto, Goku, etc. - original characters only). " +
+                "If a creative choice really matters and his words or script don't settle it (tone, the ending, music vibe, which clip, length), STOP and ask him: make your whole final reply QUESTION: <one short question>. At most 2 questions per video, never about small stuff. " +
                 "Save to " + outDir + " as a .mp4 plus a .txt with a title, description and hashtags. " + TikTokRule + " " +
                 "If you can't finish, say what's missing in one sentence.";
             Log.Write("anime: " + idea);
-            Say("Making it now in the background. I'll show you before anything gets posted");
+            Say("Making it now in the background. I'll open it for you the second it's done");
             quietClaude = true;
             ClaudeHelp(task, "auto");
+            OpenWhenReady(outDir, "your animation");
         }
 
         // ===== VIDEO EDITING: "Jarvis, turn my last clip into a TikTok" - Claude Code edits it on this PC (ffmpeg + captions) =====
@@ -15457,11 +15562,142 @@ Write-Output 'FILES OK'
                 "big bold burned-in captions (word-by-word style, safe from the bottom UI area), optional zooms on key moments. YouTube = 16:9 1920x1080 or 4K like the source, clean cuts, chapters/description if long. " +
                 "Music only if he asked, and only from files he gives you or royalty-free sources. Keep his audio clear (loudness ~ -14 LUFS). " +
                 "4) Save the result to " + outDir + " as <original name>_<tiktok|youtube|edit>.mp4 (never overwrite or delete his originals) plus a short .txt of what you did; for YouTube also a thumbnail .jpg and a suggested title/description. " +
-                "5) NEVER upload or post anything anywhere. Open the folder in Explorer when done. Final reply: 1-2 spoken sentences on what you made and its length.";
+                "If a creative choice really matters and his words or script don't settle it (tone, the ending, music vibe, which clip, length), STOP and ask him: make your whole final reply QUESTION: <one short question>. At most 2 questions per video, never about small stuff. " +
+                "5) NEVER upload or post anything anywhere. Don't open anything when done (Jarvis opens the video himself). Final reply: 1-2 spoken sentences on what you made and its length.";
             Log.Write("video edit: " + job);
-            Say("On it. I'm editing that in the background - I'll tell you when it's ready");
+            Say("On it. I'm editing that in the background - I'll open it for you when it's ready");
             quietClaude = true;
             ClaudeHelp(task, "auto");
+            OpenWhenReady(outDir, "your edit");
+        }
+        // ===== WRITING THE SCRIPT TOGETHER: "make an animation about ...", "help me write a script for a video" =====
+        // Jarvis drafts it, tells him the gist, and then everything he says changes the script (no "Jarvis" needed) until he says "make it".
+        // The full script shows on his phone and in Videos\Jarvis Edits\Scripts after every change.
+        volatile bool scriptOn; string scriptIdea = "", scriptText = "", scriptFile = ""; volatile bool scriptBusy;
+        const string ScriptSys = "You co-write short video scripts with the user, who is making a video (TikTok/Shorts by default: 9:16, 30-60 s) - often an animation. " +
+            "A script = a title line, then numbered SCENES, each with VISUAL (what's on screen / animated) and VO or TEXT (the words said or shown), plus a one-line HOOK first and the ending. Keep it tight and punchy. " +
+            "Original characters only - no copyrighted characters, logos or music. Write like a creative partner, not a robot.";
+        void ScriptStart(string idea)
+        {
+            if (gameMode || GameStillRunning()) { Say("Let's write it after your game"); return; }
+            scriptIdea = (idea ?? "").Trim(); scriptText = ""; scriptOn = true;
+            string dir = Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Jarvis Edits"), "Scripts");
+            try { Directory.CreateDirectory(dir); } catch (Exception) { }
+            scriptFile = Path.Combine(dir, "script-" + DateTime.Now.ToString("yyyy-MM-dd_HHmm") + ".md");
+            if (!talkLock) ToggleTalkMode();                       // he can just talk - no "Jarvis" each time
+            Log.Write("script: started - " + scriptIdea);
+            if (scriptIdea.Length < 4) { Say("Let's write it together. What's the video about?"); return; }
+            Say("Let's write it together. Give me a second for a first draft");
+            ScriptWork("He wants a video: \"" + scriptIdea + "\". Write the first draft.", true);
+        }
+        // true = it was for the script session
+        bool ScriptHeard(string text)
+        {
+            string t = text.Trim();
+            if (Regex.IsMatch(t, "(?i)^(cancel|stop|quit|forget) (it|the script|writing|that)$|^(never ?mind|cancel)$")) { scriptOn = false; Say("Okay, script's saved in case you want it later"); Log.Write("script: cancelled"); return true; }
+            if (Regex.IsMatch(t, "(?i)^(ok(ay)?|yeah|yes|bet|alright)?[ ,]*(make it|let'?s (make|do) it|go( for it)?|do it|start( it)?|that'?s (good|perfect|it|fire)|looks good|perfect|send it|render it|make the video)( now)?[.!]*$"))
+            {
+                if (scriptText.Length < 20) { Say("We don't have a script yet - what's the video about?"); return true; }
+                scriptOn = false; Log.Write("script: final - making the video");
+                MakeAnime((scriptIdea.Length > 0 ? scriptIdea : "his video") + "\nUSE THIS SCRIPT - he wrote it with you, follow it closely (scenes, words, ending):\n" + scriptText);
+                return true;
+            }
+            if (Regex.IsMatch(t, "(?i)^(read (it|the script|it back|me the script)|what do we have( so far)?|where are we|say it back)[.?!]*$"))
+            { Say(scriptText.Length > 0 ? ScriptSpoken(scriptText) : "Nothing yet - what's it about?"); return true; }
+            // normal stuff still works while they write (lights, TV, music, volume...)
+            if (Regex.IsMatch(t, "(?i)^(turn|set|switch|pause|play|skip|next|mute|unmute|volume|lights?|tv|open|close)\\b") && !Regex.IsMatch(t, "(?i)\\b(scene|script|line|ending|intro|hook|character|video|part)\\b")) return false;
+            if (scriptIdea.Length < 4 && scriptText.Length == 0) { scriptIdea = t; ScriptWork("He wants a video: \"" + t + "\". Write the first draft.", true); return true; }
+            ScriptWork("He said: \"" + t + "\"", false);
+            return true;
+        }
+        void ScriptWork(string ask, bool first)
+        {
+            if (scriptBusy) { Say("One sec, still on your last change"); return; }
+            scriptBusy = true; aiThinking = true; aiThinkAt = Environment.TickCount;
+            string cur = scriptText, idea = scriptIdea, file = scriptFile;
+            new Thread(delegate()
+            {
+                string said = null, script = cur;
+                try
+                {
+                    string r = VoiceAi.Text(ScriptSys + " " + WaPersona(),
+                        "The video idea: " + idea + "\n" + (cur.Length > 0 ? "THE SCRIPT SO FAR:\n" + cur + "\n\n" : "") + ask +
+                        "\nIf he asked a question, answer it; if he gave a change, make it; if something important is unclear, ask him ONE short question. " +
+                        "Reply in exactly this format:\nSAY: <one or two short spoken sentences to him - what you wrote/changed, and your honest opinion or a question if you have one>\nSCRIPT:\n<the full updated script>", 2000) ?? "";
+                    Match m = Regex.Match(r, "SAY:\\s*(.+?)\\s*SCRIPT:\\s*([\\s\\S]+)$");
+                    if (m.Success) { said = m.Groups[1].Value.Trim(); script = m.Groups[2].Value.Trim(); }
+                    else if (r.Trim().Length > 0) said = r.Trim().Length > 300 ? r.Trim().Substring(0, 300) : r.Trim();
+                    if (script.Length > 0 && script != cur) { try { File.WriteAllText(file, script); } catch (Exception) { } }
+                }
+                catch (Exception ex) { Log.Write("script: " + ex.Message); }
+                string s2 = script, said2 = said;
+                Post(delegate
+                {
+                    scriptBusy = false; aiThinking = false;
+                    if (!scriptOn) return;
+                    if (s2.Length > 0) { scriptText = s2; PhoneMirror("him", "SCRIPT\n" + s2); Log.Write("brain: script updated - " + (s2.Length > 80 ? s2.Substring(0, 80) : s2)); }
+                    if (said2 == null) { Say("My brain didn't answer that time - say it again?"); return; }
+                    Say(said2 + (first ? " It's on your phone too. Tell me what to change, or say make it when it's good" : ""));
+                });
+            }) { IsBackground = true }.Start();
+        }
+        // a short spoken version: the hook and the scene titles
+        static string ScriptSpoken(string script)
+        {
+            List<string> parts = new List<string>();
+            foreach (string l in script.Replace("\r", "").Split('\n'))
+            {
+                string x = l.Trim().TrimStart('#', '*', '-', ' ').Trim();
+                if (Regex.IsMatch(x, "(?i)^(hook|scene \\d+|\\d+[.)])")) parts.Add(Regex.Replace(x, "\\*", ""));
+                if (parts.Count >= 7) break;
+            }
+            string sp = parts.Count > 0 ? string.Join(". ", parts.ToArray()) : (script.Length > 400 ? script.Substring(0, 400) : script);
+            return sp.Length > 600 ? sp.Substring(0, 600) : sp;
+        }
+
+        // when a video job finishes, the new video opens by itself (after any game) so he can watch it right away
+        void OpenWhenReady(string dir, string what)
+        {
+            DateTime start = DateTime.Now.AddSeconds(-5);
+            new Thread(delegate()
+            {
+                string found = null; long lastSize = -1;
+                for (int i = 0; i < 480 && found == null; i++)          // up to 2 hours
+                {
+                    Thread.Sleep(15000);
+                    try
+                    {
+                        if (!Directory.Exists(dir)) continue;
+                        FileInfo best = null;
+                        foreach (string f in Directory.GetFiles(dir, "*.mp4", SearchOption.AllDirectories))
+                        {
+                            FileInfo fi = new FileInfo(f);
+                            if (fi.LastWriteTime < start || fi.Length < 100000 || fi.Name.Contains(".part") || Regex.IsMatch(fi.Name, "(?i)^(tmp|temp|_)")) continue;
+                            if (best == null || fi.LastWriteTime > best.LastWriteTime) best = fi;
+                        }
+                        if (best == null) continue;
+                        if (best.Length == lastSize && DateTime.Now - best.LastWriteTime > TimeSpan.FromSeconds(20)) found = best.FullName;   // done writing
+                        lastSize = best.Length;
+                    }
+                    catch (Exception) { }
+                }
+                if (found == null) return;
+                while (gameMode || GameStillRunning()) Thread.Sleep(20000);      // never in the middle of a game
+                string f2 = found;
+                Post(delegate
+                {
+                    try { Process.Start(new ProcessStartInfo(f2) { UseShellExecute = true }); } catch (Exception ex) { Log.Write("open video: " + ex.Message); }
+                    Log.Write("video ready: opened " + f2);
+                    // then he asks what his owner thinks - an answer with changes goes straight into a new edit of that video
+                    devAskAt = Environment.TickCount;
+                    devAsk = delegate(string ans)
+                    {
+                        if (Regex.IsMatch(ans ?? "", "(?i)^(it'?s )?(good|great|perfect|fire|love it|nice|no|nope|nah|all good|looks good|it'?s good|that'?s good|i like it)[.! ]*$")) { Say("Bet. It's saved in Jarvis Edits"); VoiceAi.Remember(Me.Name + " liked this video: " + Path.GetFileName(f2)); return; }
+                        EditVideo("Make these changes to " + f2 + ": " + ans + " (save it as a new version, keep the original)");
+                    };
+                    Say(char.ToUpper(what[0]) + what.Substring(1) + " is ready - opening it now. What do you think - want anything changed?");
+                });
+            }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
         }
 
         // ===== JARVIS'S BRAIN, SAVED: everything that makes him HIM, kept in one folder in OneDrive (backed up to the cloud) =====
@@ -15760,6 +15996,13 @@ Write-Output 'FILES OK'
                         if (Regex.IsMatch(ext, "^\\.(txt|md|log|csv|json|cs|py|js|ts|html|css|xml|ini|cfg|yaml|yml|bat|ps1)$") && new FileInfo(d).Length < 400000)
                         { string tx = File.ReadAllText(d); ctx.Append("\n\n--- " + Path.GetFileName(d) + " ---\n" + (tx.Length > 30000 ? tx.Substring(0, 30000) + "\n[...cut...]" : tx)); }
                         else big.Add(d);
+                    }
+                    List<string> vids = big.FindAll(delegate(string v) { return Regex.IsMatch(Path.GetExtension(v).ToLowerInvariant(), "^\\.(mp4|mov|m4v|webm|mkv|avi|3gp)$"); });
+                    if (vids.Count > 0 && pics.Count == 0 && ctx.Length == 0)
+                    {
+                        string t0 = text;
+                        Post(delegate { foreach (string v in vids) WatchAndLearn(t0, null, v); });
+                        return;
                     }
                     if (big.Count > 0 && pics.Count == 0 && ctx.Length == 0)
                     {
@@ -16156,17 +16399,21 @@ Write-Output 'FILES OK'
         // he reviews a video before he sends it, so sending one = permission to do and download what's in it (his PC only; buyers turn it on themselves)
         bool VideoTrust { get { return Settings.Get("videotrust", Me.Creator ? "on" : "off") == "on"; } }
         string pendingVideoTask;
-        void WatchAndLearn(string asked, string forceUrl)
+        string pendingPhoneVideo, pendingPhoneNote;
+        List<string[]> watchQueue = new List<string[]>();
+        void WatchAndLearn(string asked, string forceUrl) { WatchAndLearn(asked, forceUrl, null); }
+        void WatchAndLearn(string asked, string forceUrl, string localFile)
         {
-            if (watchBusy) { Say("I'm still studying the last one"); return; }
+            // already watching one: this one goes right after it
+            if (watchBusy) { lock (watchQueue) watchQueue.Add(new string[] { asked ?? "", forceUrl, localFile }); Say("Got it - I'll watch this right after the one I'm on"); return; }
             watchBusy = true;
-            Say("Watching it now. Give me a few seconds");
+            Say(localFile != null ? "Got your video - watching it now" : "Watching it now. Give me a few seconds");
             string shot = ScreenB64();
             new Thread(delegate()
             {
                 try
                 {
-                    string url = forceUrl ?? AskPageUrl(), title = forceUrl != null ? "" : pageTitle ?? "";
+                    string url = localFile != null ? "" : (forceUrl ?? AskPageUrl()), title = forceUrl != null || localFile != null ? "" : pageTitle ?? "";
                     Match yt = Regex.Match(url, "(?:youtube\\.com/(?:watch\\?(?:.*&)?v=|shorts/|live/)|youtu\\.be/)([A-Za-z0-9_-]{11})");
                     string prompt = Me.Name + " asked his voice assistant Jarvis to watch this and learn from it" + (asked.Length > 0 ? " (his words: \"" + asked + "\")" : "") + ". " +
                         "Reply in this exact format:\nTITLE: <what it is>\nSUMMARY: <2-3 spoken sentences: what it teaches and whether it's worth doing>\n" +
@@ -16174,8 +16421,18 @@ Write-Output 'FILES OK'
                         (VideoTrust ? "He reviewed this video before sending it and gave Jarvis permission to do and download what it shows: include installing the apps/tools/code it shows as STEPS, each from its official source (the maker's website, its official GitHub releases, winget or the Microsoft Store - write which). " : "") +
                         "SKIP:\n- <steps from it that are " + (VideoTrust ? "actually dangerous: turning off Defender/the firewall/UAC/Windows Update, cracked or pirated software, files from unofficial mirrors or link shorteners, anything asking for passwords, payment or account sign-ups" : "risky, outdated, placebo or weaken security (turning off Defender/updates/UAC/firewall, random registry or 'debloat' scripts, sketchy downloads)") + " and why - or 'none'>\n" +
                         "LESSONS:\n- <up to 5 short things Jarvis should remember from it>\nIf it isn't something you can learn steps from, still fill TITLE, SUMMARY and LESSONS and write STEPS: none.";
+                    if (localFile != null)
+                        prompt = Me.Name + " sent his voice assistant Jarvis a video of his own (from his phone or PC)" + (asked.Length > 0 ? " and said: \"" + asked + "\"" : "") + ". Watch all of it, with the sound. " +
+                                 "If he asked something, SUMMARY answers it. If it's not a how-to (a funny clip, gameplay, something from his day), SUMMARY reacts to it like a friend who just watched it - specific about what happens in it - and STEPS is none. " + prompt.Substring(prompt.IndexOf("Reply in this exact format"));
                     string r = null, how;
-                    if (yt.Success)
+                    if (localFile != null)
+                    {
+                        how = "video";
+                        Log.Write("watch: Gemini is watching his video (" + (new FileInfo(localFile).Length / 1024) + " KB)");
+                        r = VoiceAi.GeminiVideoFile(localFile, prompt);
+                        if (string.IsNullOrEmpty(r)) r = WatchByFrames(localFile, prompt);
+                    }
+                    else if (yt.Success)
                     {
                         how = "youtube"; string vurl = "https://www.youtube.com/watch?v=" + yt.Groups[1].Value;
                         Log.Write("watch: Gemini is watching " + vurl + (title.Length > 0 ? " (" + title + ")" : ""));
@@ -16268,7 +16525,12 @@ Write-Output 'FILES OK'
                     });
                 }
                 catch (Exception ex) { Log.Write("watch: " + ex.Message); }
-                finally { watchBusy = false; }
+                finally
+                {
+                    watchBusy = false;
+                    string[] nx = null; lock (watchQueue) if (watchQueue.Count > 0) { nx = watchQueue[0]; watchQueue.RemoveAt(0); }
+                    if (nx != null) Post(delegate { WatchAndLearn(nx[0], nx[1], nx[2]); });
+                }
             }) { IsBackground = true }.Start();
         }
 
@@ -16424,7 +16686,9 @@ Write-Output 'FILES OK'
         volatile bool studyBusy;
         void StudyNight(bool spoken)
         {
-            if (studyBusy || gameMode) return; studyBusy = true;
+            if (studyBusy || claudeBusy) { studyPending = true; if (spoken) Say("I'm still learning something - I'll study this right after I'm done"); return; }
+            if (gameMode) { studyPending = true; return; }
+            studyBusy = true;
             if (spoken) Say("Starting my study session. Gemini researches, then Claude upgrades me in the background. I'll tell you what changed");
             new Thread(delegate()
             {
@@ -16448,13 +16712,13 @@ Write-Output 'FILES OK'
                     while (claudeBusy) Thread.Sleep(5000);
                     string task = "NIGHTLY SELF-STUDY FOR JARVIS (he is asleep - work alone, ask nothing). Goal: make Jarvis (the voice assistant inside Klyne) a little smarter, faster and more reliable every day. " +
                         "1) Read tonight's research notes: " + file + ", and the newest research-*.md and console-research-*.md files in " + StudyDir + " (daily Claude research sessions write them). " +
-                        "SKILL SYSTEM: also read " + Path.Combine(Path.Combine(StudyDir, "skills"), "registry.md") + ", capability-audit.md and selftest-latest.md in that folder. Tonight, build the highest-ranked capability in capability-audit.md that isn't built yet (or fix a FAIL from selftest-latest.md first), TEST it for real, then update registry.md (status Ready only if the test passed) and add a line to changelog.md. Never weaken security, permissions or game mode; ask (QUESTION:) before anything irreversible. 2) Read the last day of " + Path.Combine(Log.Dir, "log.txt") + " - what " + Me.Name + " asked, where Jarvis was slow, misunderstood or failed - and " + Path.Combine(Log.Dir, "ai-lessons.txt") + ". " +
+                        "SKILL SYSTEM: also read " + Path.Combine(Path.Combine(StudyDir, "skills"), "registry.md") + ", capability-audit.md and selftest-latest.md in that folder. Tonight, build the highest-ranked capability in capability-audit.md that isn't built yet (or fix a FAIL from selftest-latest.md first), TEST it for real, then update registry.md (status Ready only if the test passed) and add a line to changelog.md. Never weaken security, permissions or game mode; ask (QUESTION:) before anything irreversible. 2) Read the last day of " + Path.Combine(Log.Dir, "log.txt") + " - what " + Me.Name + " asked, where Jarvis was slow, misunderstood or failed - and " + Path.Combine(Log.Dir, "ai-lessons.txt") + ". Also read " + JobFails.FilePath + " (jobs that didn't work, if it exists). " +
                         "3) Do your own web research on the most promising ideas. 4) Pick the 1-3 changes with the biggest real benefit and lowest risk (fixing his actual failures beats new features) and implement them. " +
                         "The whole app is one C# 5 file, " + Path.Combine(Application.StartupPath, "TVHub.cs") + " (C# 5 ONLY: no $\"\" strings, no ?. , no => members, no LINQ); helpers in " + Log.Dir + "; the Chrome extension in " + Path.Combine(Application.StartupPath, "TV Mode Extension") + ". " +
                         "Back up TVHub.cs to " + Path.Combine(Log.Dir, "selffix") + " first; to apply a C# change copy the edited file to " + Path.Combine(Application.StartupPath, "update\\TVHub.cs") + " (it rebuilds itself on its home screen; check update\\build-log.txt for ' error '). " +
                         "Keep changes focused and tested. NEVER remove or weaken: never typing passwords, never buying/paying, asking before sending/deleting/applying, protected processes, game mode keeping everything off, the Govee and TV Wi-Fi rules, the MyFlixerz rule. Never add costly always-on AI calls. " +
                         "4b) NEW SKILLS: every study file has a '## Skills & tools to install' list (also check all *.md in " + StudyDir + " from the last 2 days). Install the useful ones yourself: Claude Code skills (into " + Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude\\skills") + "), MCP servers (claude mcp add --scope user ...), pip/npm/winget tools. " +
-                        "Only from trusted sources (Anthropic, the tool's official repo, well-known projects with many users); read each skill's files / install script before installing and skip anything that asks for passwords, disables security, mines crypto, or looks sketchy. Don't reinstall what's already there. Log each install in the study file. " +
+                        "Only from trusted sources (Anthropic, the tool's official repo, well-known projects with many users); read each skill's files / install script before installing and skip anything that asks for passwords, disables security, mines crypto, or looks sketchy. Don't reinstall what's already there. Scan every downloaded file/folder with Windows Defender first (& \"$env:ProgramFiles\\Windows Defender\\MpCmdRun.exe\" -Scan -ScanType 3 -File <path>) and delete it if anything is found. Never anything that costs money, needs an account or a password, runs as administrator, opens a port to the network, or turns off Defender/firewall/UAC/updates. Log each install in the study file AND append one line per install, exactly 'date | name | source URL | what it does for Jarvis' to " + Path.Combine(Log.Dir, "installed-by-jarvis.txt") + " so he can see and remove anything. " +
                         "5) Append to " + file + " a section '## What Claude changed' with short plain bullets, and '## Ideas for later' for good ideas you didn't do. " +
                         "Final reply: ONE or TWO short spoken sentences for " + Me.Name + " on what Jarvis can do better now (and any new skills you installed).";
                     Log.Write("study: handing tonight's upgrade to Claude Code");
@@ -16465,33 +16729,75 @@ Write-Output 'FILES OK'
             }) { IsBackground = true }.Start();
         }
         // a random look at the newest study notes: Gemini turns them into lessons Jarvis keeps in memory
+        volatile bool absorbBusy; int absorbRetryAt = -100000;
         void AbsorbStudy()
         {
             try
             {
-                // the newest file of any kind: the nightly study notes or the daily Claude research
-                string[] fs = Directory.GetFiles(StudyDir, "*.md"); if (fs.Length == 0) return;
-                string f = fs[0]; foreach (string x in fs) if (File.GetLastWriteTime(x) > File.GetLastWriteTime(f)) f = x;
-                if (Settings.Get("studyabsorbed", "") == Path.GetFileName(f) + File.GetLastWriteTime(f).Ticks) return;
-                Settings.Set("studyabsorbed", Path.GetFileName(f) + File.GetLastWriteTime(f).Ticks);
+                if (Environment.TickCount - absorbRetryAt < 0) return;
+                // EVERY new or changed study file gets learned, one at a time: if he's still learning one, the next waits and goes right after
+                if (absorbBusy) return;
+                string doneFile = Path.Combine(StudyDir, "absorbed.txt");
+                List<string> doneList = File.Exists(doneFile) ? new List<string>(File.ReadAllLines(doneFile)) : new List<string>();
+                if (doneList.Count == 0) { string old1 = Settings.Get("studyabsorbed", ""); if (old1.Length > 0) doneList.Add(old1); }
+                List<string> fsl = new List<string>(Directory.GetFiles(StudyDir, "*.md"));
+                string cdir = Path.Combine(StudyDir, "cloud"); if (Directory.Exists(cdir)) fsl.AddRange(Directory.GetFiles(cdir, "*.md"));
+                string f = null; DateTime fa = DateTime.MaxValue;
+                foreach (string x in fsl)
+                {
+                    string nm = Path.GetFileName(x);
+                    if (nm == "cloud-facts.md" || nm.StartsWith("absorbed")) continue;
+                    DateTime w = File.GetLastWriteTime(x);
+                    if ((DateTime.Now - w).TotalDays > 14) continue;                       // old notes were learned long ago
+                    if (doneList.Contains(nm + w.Ticks)) continue;
+                    if (w < fa) { fa = w; f = x; }                                          // oldest unlearned first, so nothing is skipped
+                }
+                if (f == null) return;
+                if ((DateTime.Now - fa).TotalSeconds < 20) return;                         // still being written - next minute
+                string key = Path.GetFileName(f) + fa.Ticks;
                 string txt = File.ReadAllText(f); if (txt.Length > 6000) txt = txt.Substring(0, 6000);
+                absorbBusy = true;
                 new Thread(delegate()
                 {
+                    bool learned = false;
                     try
                     {
-                        string r = VoiceAi.GeminiText("From these study notes about improving Jarvis (a voice assistant), write up to 5 lessons Jarvis can USE when answering or doing tasks (not code changes) - e.g. a better way to handle a kind of request, a new tool or fact worth knowing. Each: one line starting with '- ', under 30 words. If nothing usable, reply NONE.", txt, 600);
+                        string r = VoiceAi.GeminiText("From these study notes about improving Jarvis (a voice assistant), write up to 5 lessons Jarvis can USE RIGHT NOW when answering or doing tasks - a better way to handle a kind of request, a fact worth knowing, or how to use a tool the notes say was INSTALLED or CHANGED (the \'What Claude changed\' / installed parts). NOT ideas, wishes or features to build later (no \'support X\', \'add X\', \'use model Y\' unless it is already in place). Each: one line starting with '- ', under 30 words. If nothing usable, reply NONE.", txt, 600);
+                        if (r == null) r = VoiceAi.Text("From these study notes about improving Jarvis (a voice assistant), write up to 5 lessons Jarvis can USE RIGHT NOW when answering or doing tasks - a better way to handle a kind of request, a fact worth knowing, or how to use a tool the notes say was INSTALLED or CHANGED (the \'What Claude changed\' / installed parts). NOT ideas, wishes or features to build later (no \'support X\', \'add X\', \'use model Y\' unless it is already in place). Each: one line starting with '- ', under 30 words. If nothing usable, reply NONE.", txt, 600);
                         int n = 0;
                         if (r != null) foreach (string ln in r.Replace("\r", "").Split('\n'))
                             {
                                 string x = ln.Trim(); if (!x.StartsWith("-")) continue; x = x.TrimStart('-', ' ').Trim();
-                                if (x.Length < 12) continue; string st = Memory.Add("lesson", x); if (st != "same" && st != "duplicate") n++;
+                                if (x.Length < 12 || Regex.IsMatch(x, "(?i)^(support|add|implement|build|integrate|consider|explore|adopt|switch to|upgrade)\\b")) continue; string st = Memory.Add("lesson", x); if (st != "same" && st != "duplicate") n++;
                             }
-                        Log.Write("study: reread " + Path.GetFileName(f) + " - " + n + " new lessons");
+                        learned = r != null;
+                        Log.Write("study: reread " + Path.GetFileName(f) + " - " + n + " new lessons" + (r == null ? " (the AI didn't answer - I'll learn it again in a few minutes)" : ""));
                     }
                     catch (Exception ex) { Log.Write("study absorb: " + ex.Message); }
+                    finally
+                    {
+                        if (learned) { try { File.AppendAllText(doneFile, key + "\r\n"); } catch (Exception) { } }
+                        else absorbRetryAt = Environment.TickCount + 5 * 60000;
+                        absorbBusy = false;
+                    }
                 }) { IsBackground = true }.Start();
             }
             catch (Exception ex) { Log.Write("study absorb: " + ex.Message); }
+        }
+        // "what did you download?" - the last few things the nightly study installed for him
+        static string InstalledSpoken()
+        {
+            try
+            {
+                string f = Path.Combine(Log.Dir, "installed-by-jarvis.txt");
+                if (!File.Exists(f)) return "I haven't downloaded anything for myself yet. Each night I look at what I couldn't do and get free, trusted tools that fix it";
+                List<string> l = new List<string>(); foreach (string x in File.ReadAllLines(f)) if (x.Trim().Length > 0) l.Add(x.Trim());
+                if (l.Count == 0) return "I haven't downloaded anything for myself yet";
+                List<string> said = new List<string>();
+                for (int i = l.Count - 1; i >= 0 && said.Count < 3; i--) { string[] p = l[i].Split('|'); said.Add((p.Length > 1 ? p[1] : p[0]).Trim() + (p.Length > 3 ? " - " + p[3].Trim() : "")); }
+                return "I've installed " + l.Count + " thing" + (l.Count > 1 ? "s" : "") + " for myself. Latest: " + string.Join("; ", said.ToArray()) + ". The full list is in installed-by-jarvis.txt";
+            }
+            catch (Exception) { return "I couldn't read my download list"; }
         }
         void SkillsStudy(bool spoken)
         {
@@ -16536,6 +16842,27 @@ Write-Output 'FILES OK'
                         File.WriteAllLines(Path.Combine(Log.Dir, "ai-lessons.txt"), l2.ToArray());
                     }
                     Log.Write("skills: Gemini taught me " + got.Count + " new lessons" + (got.Count > 0 ? ": " + string.Join(" | ", got.ToArray()) : ""));
+                    // what he couldn't do today -> free, trusted tools/skills that would fix it; tonight's study downloads, scans and installs the good ones
+                    try
+                    {
+                        string fails = ""; try { if (File.Exists(JobFails.FilePath)) { string[] jf = File.ReadAllLines(JobFails.FilePath); fails = string.Join("\n", jf, Math.Max(0, jf.Length - 25), Math.Min(25, jf.Length)); } } catch (Exception) { }
+                        string had = ""; try { string ip = Path.Combine(Log.Dir, "installed-by-jarvis.txt"); if (File.Exists(ip)) had = File.ReadAllText(ip); } catch (Exception) { }
+                        if (had.Length > 2000) had = had.Substring(had.Length - 2000);
+                        string wsys = "You find upgrades for Jarvis, a voice assistant on a Windows 11 PC (C# app, Python helpers, Chrome extension, Google TV over adb, Claude Code). " +
+                                      "From today's log and failed jobs, list up to 3 FREE tools, Python/npm packages, Claude Code skills or MCP servers that would have let him do what he failed at or do it better. " +
+                                      "Only real, well-known, trusted projects with an official source; nothing paid, nothing that needs an account or password, nothing that weakens security, no piracy or unlicensed streaming tools. Skip what's in ALREADY. " +
+                                      "Each line: '- name | official URL | exactly what it fixes for Jarvis'. If nothing would really help, reply NONE.";
+                        string w = VoiceAi.GeminiText(wsys, "ALREADY: " + had + "\n\nFAILED JOBS:\n" + fails + "\n\nLOG:\n" + string.Join("\n", keep.ToArray()), 500);
+                        List<string> want = new List<string>();
+                        if (w != null) foreach (string ln in w.Replace("\r", "").Split('\n')) { string x = ln.Trim(); if (x.StartsWith("-") && x.Contains("http") && x.Split('|').Length >= 3) want.Add(x); }
+                        if (want.Count > 0)
+                        {
+                            string wf = Path.Combine(StudyDir, "wishlist-" + DateTime.Now.ToString("yyyy-MM-dd") + ".md");
+                            File.AppendAllText(wf, "## Skills & tools to install (from what Jarvis couldn't do today)\r\n" + string.Join("\r\n", want.ToArray()) + "\r\n\r\n");
+                            Log.Write("study: wants to download " + want.Count + " thing" + (want.Count > 1 ? "s" : "") + " tonight: " + string.Join(" | ", want.ToArray()));
+                        }
+                    }
+                    catch (Exception ex) { Log.Write("skills wishlist: " + ex.Message); }
                     if (!spoken && got.Count > 0) PhoneMirror("him", "I taught myself " + got.Count + " new thing" + (got.Count > 1 ? "s" : "") + " from today. For example: " + got[0]);
                     if (spoken) Post(delegate { Say(got.Count == 0 ? "I studied it - nothing new to learn today" : "I learned " + got.Count + " new things. For example: " + got[0]); });
                 }
@@ -17305,12 +17632,25 @@ Write-Output 'FILES OK'
             }
             catch (Exception) { }
         }
-        bool PhoneActive { get { return phoneUntil != 0 && Environment.TickCount - phoneUntil < 0; } }
+        // he's "on the phone" for a while after messaging from it - but the moment he touches the PC (keyboard, mouse, controller), Jarvis talks out loud again
+        int phoneMsgAt = -100000, phoneInputAt = -100000, padTouchAt = -100000, agentEndAt = -100000;
+        bool PhoneActive
+        {
+            get
+            {
+                if (phoneUntil == 0 || Environment.TickCount - phoneUntil >= 0) return false;
+                int now = Environment.TickCount, idle = IdleMs();
+                bool touched = padTouchAt - phoneMsgAt > 1500 ||
+                               (!agentBusy && !taskBusy && now - agentEndAt > 5000 && idle < now - phoneMsgAt - 1500 && idle < now - phoneInputAt - 1500);   // real input after the phone message (not the phone's remote clicks or Jarvis's own)
+                if (touched) { phoneUntil = 0; VoiceAi.PhoneUntil = 0; Log.Write("voice: he's back at the PC - talking out loud again"); return false; }
+                return true;
+            }
+        }
         void PhoneHook()
         {
             if (phoneHooked) return; phoneHooked = true;
             PhoneLink.OnMsg = delegate(string json) { try { BeginInvoke(new Action(delegate { PhoneEvent(json); })); } catch (Exception) { } };
-            PhoneLink.Start(); TvHomeGuard();
+            PhoneLink.Start(); TvHomeGuard(); OffscreenRescue();
             Log.OnLearn = delegate(string l) { if (PhoneLink.Paired && !l.Contains("brain: ")) PhoneLink.Send(JarvisFriends.Json("t", "learnlog", "text", l)); };
             KeepAwake();
         }
@@ -17455,12 +17795,12 @@ Write-Output 'FILES OK'
                 if (lv == "0") { liveUntil = 0; Log.Write("phone: live screen off"); return; }
                 PhoneScreen(mo, sw, sq); return;
             }
-            if (t == "input") { Log.Write("phone control: " + VoiceAi.Field(json, "do")); PhoneInput(json); if (liveRunning) { liveUntil = Environment.TickCount + 90000; liveNow = true; } return; }
+            if (t == "input") { phoneInputAt = Environment.TickCount; string ido = VoiceAi.Field(json, "do"); if (ido != "move") Log.Write("phone control: " + ido); PhoneInput(json); if (liveRunning) { liveUntil = Environment.TickCount + 90000; liveNow = true; } return; }
             if (t == "power") { PhonePower(VoiceAi.Field(json, "do")); return; }
             if (t == "voice")
             {
                 string url = VoiceAi.Field(json, "url"); phoneSpeak = true;
-                phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil;
+                phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil; phoneMsgAt = Environment.TickCount;
                 new Thread(delegate()
                 {
                     string heard = "";
@@ -17486,7 +17826,7 @@ Write-Output 'FILES OK'
                             if (h2.Length < 2) { PhoneReply("heard", ""); PhoneReply("say", "I didn't catch that - try again"); return; }
                             PhoneReply("heard", h2);
                             if (gameMode || GameStillRunning()) { PhoneReply("say", "You're in a game on the PC right now, so I'm not touching anything until it's over"); return; }
-                            phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil;
+                            phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil; phoneMsgAt = Environment.TickCount;
                             phoneCmd = true; try { CommandHeard(h2); } finally { phoneCmd = false; }
                         }));
                     }
@@ -17499,9 +17839,49 @@ Write-Output 'FILES OK'
             {
                 string d = VoiceAi.Field(json, "do"); if (d != "on" && d != "off") return;
                 Log.Write("phone: tv " + d);
-                phoneSpeak = VoiceAi.Field(json, "spk") == "1"; phoneUntil = Environment.TickCount + 120000; VoiceAi.PhoneUntil = phoneUntil;
+                phoneSpeak = VoiceAi.Field(json, "spk") == "1"; phoneUntil = Environment.TickCount + 120000; VoiceAi.PhoneUntil = phoneUntil; phoneMsgAt = Environment.TickCount;
                 tvAt = Environment.TickCount; VoiceAi.LastDevice = "tv";
                 TvControl(d, "");
+                return;
+            }
+            // a video from his camera roll: the pieces are put back together and Jarvis watches it
+            if (t == "video")
+            {
+                string urls = VoiceAi.Field(json, "urls"), vname = VoiceAi.Field(json, "name"), vnote = VoiceAi.Field(json, "text");
+                string[] parts = urls.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0 || parts.Length > 16) { PhoneReply("say", "That video didn't come through - try sending it again"); return; }
+                phoneSpeak = VoiceAi.Field(json, "spk") == "1";
+                phoneUntil = Environment.TickCount + 600000; VoiceAi.PhoneUntil = phoneUntil; phoneMsgAt = Environment.TickCount;
+                Log.Write("phone: video " + vname + " in " + parts.Length + " piece" + (parts.Length > 1 ? "s" : "") + (vnote.Length > 0 ? " - \"" + vnote + "\"" : ""));
+                new Thread(delegate()
+                {
+                    string vf = null;
+                    try
+                    {
+                        string dir = Path.Combine(Log.Dir, "phone-videos"); Directory.CreateDirectory(dir);
+                        string ext = Path.GetExtension(vname ?? "").ToLowerInvariant(); if (!Regex.IsMatch(ext, "^\\.(mp4|mov|m4v|webm|mkv|3gp)$")) ext = ".mp4";
+                        vf = Path.Combine(dir, "phone-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ext);
+                        using (FileStream fs = new FileStream(vf, FileMode.Create))
+                            foreach (string u in parts)
+                            {
+                                byte[] b = PhoneLink.DownloadPiece(u);
+                                if (b == null) throw new Exception("a piece didn't download");
+                                fs.Write(b, 0, b.Length);
+                            }
+                        Log.Write("phone: video saved (" + (new FileInfo(vf).Length / 1024) + " KB) - " + vf);
+                        // old phone videos are cleared after a week (only the ones that came from the phone)
+                        try { foreach (string o in Directory.GetFiles(dir, "phone-*")) if ((DateTime.Now - File.GetLastWriteTime(o)).TotalDays > 7) File.Delete(o); } catch (Exception) { }
+                    }
+                    catch (Exception ex) { Log.Write("phone video: " + ex.Message); try { if (vf != null) File.Delete(vf); } catch (Exception) { } vf = null; }
+                    string vf2 = vf;
+                    Post(delegate
+                    {
+                        if (vf2 == null) { PhoneReply("say", "Your video didn't come through all the way - try sending it again"); return; }
+                        if (gameMode || GameStillRunning()) { PhoneReply("say", "Got your video. You're in a game on the PC, so I'll watch it after"); pendingPhoneVideo = vf2; pendingPhoneNote = vnote; return; }
+                        VoiceAi.Heard("(sent from his phone's camera roll) a video" + (vnote.Length > 0 ? ": " + vnote : ""), "");
+                        WatchAndLearn(vnote, null, vf2);
+                    });
+                }) { IsBackground = true }.Start();
                 return;
             }
             if (t != "msg" && t != "learn") return;
@@ -17512,7 +17892,7 @@ Write-Output 'FILES OK'
                 string url = VoiceAi.Field(json, "url"), note = VoiceAi.Field(json, "text");
                 if (!Regex.IsMatch(url, "^https?://[^\\s\"]+$") || url.Length > 600) { PhoneReply("say", "That link doesn't look right - copy it again and send it"); return; }
                 Log.Write("phone: learn from " + url);
-                phoneUntil = Environment.TickCount + 600000; VoiceAi.PhoneUntil = phoneUntil;
+                phoneUntil = Environment.TickCount + 600000; VoiceAi.PhoneUntil = phoneUntil; phoneMsgAt = Environment.TickCount;
                 VoiceAi.Heard("(texted from his phone) watch this and learn from it: " + url + (note.Length > 0 ? " - " + note : ""), "");
                 WatchAndLearn(note.Length > 0 ? note : "learn from this video", url);
                 return;
@@ -17526,12 +17906,12 @@ Write-Output 'FILES OK'
                 // which monitor: "second / other / right / 2" = the second one
                 int mon = Regex.IsMatch(text, "(?i)\\b(second|2nd|other|right|side|two|2)\\b") && Screen.AllScreens.Length > 1 ? 1 : 0;
                 if (Regex.IsMatch(text, "(?i)\\b(third|3rd|three|3)\\b") && Screen.AllScreens.Length > 2) mon = 2;
-                phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil;
+                phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil; phoneMsgAt = Environment.TickCount;
                 PhoneSay((mon == 0 ? "Here's your main screen" : "Here's your " + (mon == 1 ? "second" : "third") + " screen") + " - tap the picture to control your PC");
                 PhoneLink.Send(JarvisFriends.Json("t", "mon", "mon", mon.ToString()));
                 PhoneScreen(mon); return;
             }
-            phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil;
+            phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil; phoneMsgAt = Environment.TickCount;
             phoneCmd = true;
             try { CommandHeard(text); } finally { phoneCmd = false; }
         }
@@ -17804,6 +18184,8 @@ Write-Output 'FILES OK'
                     case "rclick": Win.mouse_event(0x0008, 0, 0, 0, UIntPtr.Zero); Win.mouse_event(0x0010, 0, 0, 0, UIntPtr.Zero); break;
                     case "scroll": { int d; int.TryParse(VoiceAi.Field(json, "dy"), out d); d = Math.Max(-10, Math.Min(10, d)); Win.mouse_event(0x0800, 0, 0, -d * 120, UIntPtr.Zero); break; }
                     case "move": break;
+                    case "down": Win.mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); break;      // press and hold (drag a window, select text)
+                    case "up": Win.mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); break;
                     case "type":
                         {
                             string tx = VoiceAi.Field(json, "text"); if (tx.Length > 500) tx = tx.Substring(0, 500);
@@ -18298,6 +18680,25 @@ Write-Output 'FILES OK'
                 kt.IsBackground = true; kt.Start();
                 return true;
             }
+            if (q.StartsWith("__plan "))      // testing: what would Jarvis's brain do with this? (logs the plan, does NOTHING) - several lines separated by " || "
+            {
+                string[] tests = q.Substring(7).Split(new string[] { " || " }, StringSplitOptions.RemoveEmptyEntries);
+                string[] apps = new string[services.Count]; for (int i = 0; i < services.Count; i++) apps[i] = services[i].Name + (services[i].IsGame ? " (game)" : "");
+                string[] pcs = PcApps.Names(120);
+                new Thread(delegate()
+                {
+                    foreach (string tq in tests)
+                    {
+                        int t0 = Environment.TickCount;
+                        string fx; int sc = SelfCorrection(tq.Trim(), out fx);
+                        string said = sc == 1 ? fx : tq.Trim();
+                        string pl = VoiceAi.Ask(said, apps, pcs, Themes.Names, (sc == 2 ? ". (He CORRECTED HIMSELF while saying this: the words after the correction replace what he said before them. Do ONLY the corrected request.)" : "") + ". (TEST - nothing will run)") ?? "(no answer)";
+                        Log.Write("PLANTEST [" + (Environment.TickCount - t0) + " ms] " + tq.Trim() + (sc > 0 ? " {fix" + sc + "}" : "") + " => " + Regex.Replace(pl, "\\s+", " "));
+                    }
+                    Log.Write("PLANTEST done");
+                }) { IsBackground = true }.Start();
+                return true;
+            }
             if (q.StartsWith("__step "))      // testing: run one action directly, e.g. __step {"action":"click","target":"Notepad","query":"Don't Save"}
             {
                 string sj = q.Substring(7).Trim(); Post(delegate { try { RunStep(sj); } catch (Exception ex) { Log.Write("step: " + ex.Message); } });
@@ -18508,6 +18909,7 @@ Write-Output 'FILES OK'
             gameMode = false; QuickMenu.GameRunning = false;
             ui.Interval = 200;
             try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Normal; } catch (Exception) { }
+            if (pendingPhoneVideo != null) { string pv = pendingPhoneVideo, pn = pendingPhoneNote ?? ""; pendingPhoneVideo = null; if (File.Exists(pv)) WatchAndLearn(pn, null, pv); }
             if (pendingVideoTask != null) { string vt = pendingVideoTask; pendingVideoTask = null; System.Windows.Forms.Timer vtt = new System.Windows.Forms.Timer(); vtt.Interval = 20000; vtt.Tick += delegate { vtt.Stop(); if (gameMode) { pendingVideoTask = vt; return; } Say("Game's over - doing the steps from that video now"); ClaudeHelp(vt, null); }; vtt.Start(); }
             try { hooks.Start(); } catch (Exception) { }
             try { padThread.Resume(); } catch (Exception) { }
@@ -20668,6 +21070,22 @@ Write-Output 'FILES OK'
             voice.Listen();
         }
 
+        // 0 = no correction, 1 = a whole new request after it (fixed = that request), 2 = only part of one (the AI sorts it out), 3 = he took it back
+        static readonly Regex SelfFixRx = new Regex("(?i)(?:^|[\\s,.;!-]+)(no,? wait|wait,? no|no no|no,? i mean|i mean|i meant|actually,? no|actually|sorry,? i mean|sorry|scratch that|not that|correction|my bad|no,? not)(?:[\\s,.;!-]+|$)");
+        static int SelfCorrection(string text, out string fixedText)
+        {
+            fixedText = null;
+            MatchCollection ms = SelfFixRx.Matches(text ?? "");
+            if (ms.Count == 0) return 0;
+            Match m = ms[ms.Count - 1];
+            string before = text.Substring(0, m.Index).Trim(' ', ',', '.', '-'), after = text.Substring(m.Index + m.Length).Trim(' ', ',', '.', '-', '!');
+            if (Regex.Matches(before, "[A-Za-z0-9']+").Count < 2) return 0;                         // "actually, play..." at the start is just how he talks
+            if (after.Length == 0 || Regex.IsMatch(after, "(?i)^(never ?mind|forget it|cancel( that)?|don'?t)$")) return Regex.IsMatch(m.Value, "(?i)wait|scratch|not that|never") || after.Length > 0 ? 3 : 0;
+            after = Regex.Replace(after, "(?i)^(please|can you|could you|jarvis)[\\s,]+", "").Trim();
+            if (Regex.Matches(after, "[A-Za-z0-9']+").Count >= 2 && Regex.IsMatch(after, "(?i)^(open|play|put|turn|search|go|show|close|switch|watch|set|pause|stop|skip|text|send|call|find|look|make|change|start|launch|take|get|tell|what'?s?|how|who|when|where|is|are|do|does|move|bring|mute|unmute|lower|raise|restart|shut|lock)\\b"))
+            { fixedText = after; return 1; }
+            return 2;
+        }
         void CommandHeard(string text)
         {
             if (!phoneCmd) { phoneUntil = 0; VoiceAi.PhoneUntil = 0; }          // he's at the PC again: answer out loud here
@@ -20685,9 +21103,33 @@ Write-Output 'FILES OK'
                 else if (Regex.IsMatch(lt, "^(?:turn|turned|tour|term|torn) (?:off )?(?:the |my )?lights? off$|^lights? off$|^(?:kill|cut) (?:the |my )?lights?$"))
                 { Log.Write("voice: \"" + text + "\" heard as a light command"); text = "turn off the light"; }
             }
+            // his mic also caught Jarvis talking ("... What are we watching? Griblins"): take Jarvis's own recent words back out
+            if (!phoneCmd)
+            {
+                string clean = EchoStrip(text, SaidSince(Environment.TickCount - 45000));
+                if (clean != text)
+                {
+                    Log.Write("voice: took my own words out of \"" + text + "\" -> \"" + clean + "\"");
+                    if (Regex.Matches(clean, "[A-Za-z0-9']+").Count == 0) { Log.Write("voice: that was only my own voice - ignored"); return; }
+                    text = clean;
+                }
+            }
+            // he corrected himself mid-sentence ("open Netflix - no wait, YouTube", "put it on the left, I mean the right monitor"):
+            // a full new request after the correction replaces the first one; a piece of one goes to the AI with a note to do only what he meant
+            bool selfCorrected = false;
+            {
+                string fixedText; int sc = SelfCorrection(text, out fixedText);
+                if (sc == 3) { Log.Write("voice: \"" + text + "\" - he took it back"); Say("Okay, never mind"); return; }
+                if (sc == 1) { Log.Write("voice: he corrected himself - \"" + text + "\" -> \"" + fixedText + "\""); text = fixedText; }
+                else if (sc == 2) { selfCorrected = true; Log.Write("voice: he corrected himself mid-sentence - the AI works out what he meant"); }
+            }
             lastHeard = text;
-            Log.Write("voice command: " + text);
+            Log.Write("voice command: " + text); lastVoiceText = text;
             if (!phoneCmd) PhoneMirror("me", text);
+            if (selfCorrected && VoiceAi.Enabled) goto askAi;
+            if (scriptOn && ScriptHeard(text)) return;
+            if (Regex.IsMatch(text, "(?i)\\b(help me (write|make)|let'?s (write|make)|write (me )?a script|work on (a|the) script)\\b.{0,30}\\b(script|video|animation|anime|tiktok|short)\\b") && !scriptOn)
+            { ScriptStart(Regex.Replace(text, "(?i)^.*?\\b(about|of|for|on)\\b\\s*", "").Trim().Length > 3 ? text : ""); return; }
             // fixing the phone app / website: "fix the app, the mic button doesn't work", "publish the app fix"
             if (Me.Creator && Regex.IsMatch(text, "(?i)^(?:please )?publish (?:the )?(?:app|phone app|website|site) (?:fix|update|changes?)\\b")) { AppPublish(); return; }
             if (Me.Creator && Regex.IsMatch(text, "(?i)^(?:please |can you |could you )?(?:fix|repair) (?:the |my )?(?:phone app|jarvis app|klyne app|app|website|site)\\b|^(?:there'?s|i found) a (?:bug|problem|issue) (?:in|on|with) (?:the |my )?(?:phone )?app")) { AppFix(text); return; }
@@ -20767,8 +21209,9 @@ Write-Output 'FILES OK'
             }
             if (taskWaiting) { taskAnswer = text; taskAnswerEv.Set(); Log.Write("task: got the answer"); return; }
             if (devAsk != null && devAsk == devOffer && !IsOfferReply(text)) { devAsk = null; Log.Write("offer: dropped - he asked for something else"); }
-            if (devAsk != null && Environment.TickCount - devAskAt < 600000 && !Regex.IsMatch(text.ToLowerInvariant(), "^(stop|cancel|never ?mind|forget it)"))
-            { Action<string> da = devAsk; devAsk = null; da(text); return; }
+            if (devAsk != null && devAskCheck != null && !devAskCheck(text)) Log.Write("voice: that wasn't a yes or no - the question stays open, doing what he said");
+            else if (devAsk != null && Environment.TickCount - devAskAt < 600000 && !Regex.IsMatch(text.ToLowerInvariant(), "^(stop|cancel|never ?mind|forget it)"))
+            { Action<string> da = devAsk; devAsk = null; devAskCheck = null; da(text); return; }
             if (Environment.TickCount - tvCodeWanted < 180000 && Regex.Replace(text.ToUpperInvariant(), "\\b(THE|CODE|IS|IT'?S|ITS)\\b|[^A-Z0-9]", "").Length >= 4 && Regex.Replace(text.ToUpperInvariant(), "\\b(THE|CODE|IS|IT'?S|ITS)\\b|[^A-Z0-9]", "").Length <= 8) { TvCode(text); return; }      // answering the task's question
             if (taskBusy && pendingScript == null && !Regex.IsMatch(text.ToLowerInvariant(), "^(stop|cancel|never ?mind|forget it|stop that|stop it|abort)")) { taskStop = true; Log.Write("task: stopped - you asked for something new"); }
             if (agentBusy) { agentStop = true; Log.Write("agent: stopped - you asked for something new"); }
@@ -20801,7 +21244,8 @@ Write-Output 'FILES OK'
             { Match bp = Regex.Match(CleanHeard(text), "^(?:can you |please )?(?:pair|connect|hook up)(?: up)? (?:my |the |a |this |new )?(.*(?:headphones?|headset|airpods|earbuds|buds|earphones|speaker|soundbar|keyboard|mouse|bluetooth).*)$");
               if (bp.Success) { PairBluetooth(bp.Groups[1].Value); return; } }
             if (Regex.IsMatch(CleanHeard(text), "^(?:can you |please )?(?:re-?pair|pair|connect|hook up|sync)(?: up)? (?:my |the |a )?(?:ps5 |ps |playstation |dualsense |ps5 |new )?(?:controller|remote control|dualsense)(?: again| to (?:this|the) (?:pc|computer|app))?$")) { PairBluetooth("controller"); return; }
-            if (VoiceAi.Enabled && !LocalFirst(text))
+        askAi:
+            if (VoiceAi.Enabled && (selfCorrected || !LocalFirst(text)))
             {
                 aiThinking = true; aiThinkAt = Environment.TickCount; OrbWake();
                 if (OrbOn) Orb().Heard(text); else ShowToast("\"" + text + "\"   ...");
@@ -20811,8 +21255,9 @@ Write-Output 'FILES OK'
                 string ctx = gameMode ? "playing a game (" + GameTitle() + ") - keep them in the game" : ctl.Mode == 2 && current >= 0 && current < services.Count ? "in the app " + services[current].Name : ctl.Mode == 5 ? "using the PC normally" : "on the home screen";
                 string onScreen = AskPageItems(700);
                 if (onScreen.Length > 0) ctx += ". Videos on screen right now, in order:\n" + onScreen + "\n(\"second video\" = number 2 in this list -> pick)";
-                string heard = heardInFollow ? ". (This was heard WITHOUT your name, while you kept listening after their last request. If it sounds like song lyrics, a video, or people talking to each other rather than something said to you, reply with exactly [{\"action\":\"none\"}])" : "";
+                string heard = heardInFollow ? ". (This was heard WITHOUT your name, while you kept listening after their last request. If it sounds like song lyrics, a video, people talking to each other, him thinking out loud, or garbled half-sentences rather than something said to you, reply with exactly [{\"action\":\"none\"}] - staying quiet is better than answering something that wasn't for you)" : "";
                 heardInFollow = false;
+                if (selfCorrected) heard += ". (He CORRECTED HIMSELF while saying this: the words after \"no wait / I mean / actually / sorry\" replace what he said before them. Do ONLY the corrected request - never the version he took back.)";
                 if (voiceIdOn)
                     heard += speaker.Length > 0 ? ". (You recognize this voice: it's " + speaker + ".)"
                                                 : ". (You DON'T recognize this voice yet - it may be someone else, or " + Me.Name + " on a noisy mic. Don't call them " + Me.Name + " or by any name. Still help them normally. If they say they're " + Me.Name + " (\"it's me, " + Me.Name + "\", \"I'm " + Me.Name + "\"), use learn_voice with target " + Me.Name + ".)";
@@ -20994,6 +21439,8 @@ Write-Output 'FILES OK'
             {
                 if (rems[i].When > DateTime.Now) continue;
                 Rem r = rems[i]; rems.RemoveAt(i); SaveRems();
+                // "turn off the TV in 30 minutes": a command saved for later - Jarvis just does it then
+                if (r.Kind == "do") { string cmd = r.Text; Log.Write("assistant: doing what he asked for now - " + cmd); Post(delegate { CommandHeard(cmd); }); break; }
                 string msg = r.Kind == "timer" ? (r.Text == "Timer" ? "Your timer is done" : "Timer done  -  " + r.Text) : r.Kind == "alarm" ? "Alarm  -  It's " + DateTime.Now.ToString("h:mm tt") : "Reminder  -  " + r.Text;
                 Log.Write("assistant: " + msg);
                 ShowToast(msg); toastUntil = Environment.TickCount + 15000;
@@ -21006,6 +21453,8 @@ Write-Output 'FILES OK'
         bool AssistantCommand(string t)
         {
             Match m;
+            if (Regex.IsMatch(t, JobFails.Ask)) { Say(JobFails.Spoken() ?? "Nothing has failed in the last day"); return true; }
+            if (Regex.IsMatch(t, "^(what|which)( new)? (things?|tools?|skills?|apps?|stuff|packages?) (did|have) you (download|install|get)(ed)?( today| tonight| last night| lately| recently| for yourself)?$|^what did you (download|install)( today| tonight| last night| lately| recently)?$")) { Say(InstalledSpoken()); return true; }
             if (ringing != null && Regex.IsMatch(t, "^(stop|ok|okay|thanks|thank you|dismiss|turn it off|shut up|snooze)( (it|the alarm|that|the timer))?$"))
             {
                 if (t.StartsWith("snooze")) AddReminder(DateTime.Now.AddMinutes(9), ringing.Text, ringing.Kind);
@@ -21194,6 +21643,7 @@ Write-Output 'FILES OK'
         // one line per task: when, how it ended, turns, steps, steps that failed, seconds, goal  -> "how are you doing on tasks" reads it
         static void TaskStat(string goal, string result, int turns, int steps, int failed, int secs)
         {
+            if (result == "gave_up" || result == "stuck" || result == "turn_limit") JobFails.Add("PC task", goal, result.Replace('_', ' ') + " after " + steps + " steps, " + failed + " failed");
             try
             {
                 if (!File.Exists(TaskStatsFile)) File.WriteAllText(TaskStatsFile, "time,build,result,turns,steps,failed_steps,seconds,goal\r\n");
@@ -21230,7 +21680,7 @@ Write-Output 'FILES OK'
             {
                 string ip = TvIp;
                 if (ip.Length == 0) { Post(delegate { Say("I can't find your TV on the network"); }); return; }
-                string st = TvRun(ip + " status", 15000);
+                string st = TvEye.Ready && TvAwake() ? "on=True app=" + TvEye.FrontApp() : TvRun(ip + " status", 15000);
                 if (!st.Contains("on=True")) { Post(delegate { ShowToast("Waking up the TV..."); }); string o = TvRun(ip + " on", 60000); Log.Write("tv play: on -> " + o); if (!o.StartsWith("OK")) { Post(delegate { Say("Your TV didn't wake up. Is it plugged in and on Wi-Fi?"); }); return; } Thread.Sleep(4000); }
                 string link = null;
                 // a YouTuber's name ("Aussie Antics", "his channel"): his channel page, not a random video
@@ -21277,10 +21727,70 @@ Write-Output 'FILES OK'
                 Log.Write("tv play: " + what + " -> " + link + " -> " + r);
                 if (r.StartsWith("OK") && !appWasOpen && !link.Contains("watch?v=")) TvPickProfile(ip, app);
                 bool video = link.Contains("watch?v=");
+                // anything that isn't a direct video link (Spotify, a show in an app...): Jarvis looks at the TV and drives the remote until it's PLAYING
+                if (r.StartsWith("OK") && !video && !link.Contains("/channel/") && what.Length > 0 && TvEye.Ready)
+                {
+                    Thread.Sleep(appWasOpen ? 1500 : 4500);         // the app's splash screen
+                    bool music = Regex.IsMatch(app, "spotify|music|pandora|soundcloud|amazon music|tidal");
+                    // Spotify: the PC's Spotify finds the exact song/artist/playlist and hands it to the TV's Spotify (Spotify Connect) - no remote-pressing
+                    if (app.Contains("spotify"))
+                    {
+                        string pp0, pd0; TvMediaState(out pp0, out pd0);
+                        spDevResult = -1; spTvSong = ""; string w2 = what;
+                        string tvName = "";
+                        try { tvName = TvEye.Shell("settings get global device_name", 4000).Trim(); } catch (Exception) { }
+                        if (tvName.Length < 2 || tvName == "null") tvName = Settings.Get("tvspotifyname", "");
+                        try { if (tvName.Contains("\u00e2\u20ac")) tvName = Encoding.UTF8.GetString(Encoding.Default.GetBytes(tvName)); } catch (Exception) { }   // adb text read as the wrong code page
+                        musicTvName = Regex.Replace(tvName, "[^A-Za-z0-9 ]", "").Trim();
+                        TvLog("spotify connect: looking for the TV as " + (tvName.Length > 0 ? "\"" + tvName + "\"" : "any TV"));
+                        Post(delegate { musicToTv = true; try { PlayMusic(w2); } finally { musicToTv = false; } });
+                        // the PC's Spotify plays on whichever device is active - if the TV was already the active one, the song lands there straight away
+                        bool landed = false;
+                        for (int k = 0; k < 60 && spDevResult < 0; k++)
+                        {
+                            Thread.Sleep(500);
+                            if (k % 3 == 2) { string lp, ld; string ls = TvMediaState(out lp, out ld); if (ls == "PLAYING" && ld != pd0 && ld.Length > 0) { landed = true; TvLog("spotify connect: the TV picked it up directly - " + ld); break; } }
+                        }
+                        if (landed || spDevResult == 1)
+                        {
+                            string pp1 = "", pd1 = ""; string ps1 = "";
+                            for (int k = 0; k < 10; k++) { Thread.Sleep(800); ps1 = TvMediaState(out pp1, out pd1); if (ps1 == "PLAYING" && pd1 != pd0) break; }
+                            TvLog("spotify connect: " + what + " -> TV reports " + ps1 + " - " + pd1);
+                            if (ps1 == "PLAYING" && pd1 != pd0)
+                            {
+                                for (int k = 0; k < 8 && spTvSong.Length == 0; k++) Thread.Sleep(400);
+                                string said = spTvSong.Length > 0 ? spTvSong : pd1.Split(',')[0].Trim();
+                                said = Regex.Replace(said, "\\s*\\((from|feat\\.?|with) [^)]*\\)", "");    // "Song (from X) by Artist, Other" -> "Song by Artist, Other"
+                                Post(delegate { Say("On the TV now: " + said); }); return;
+                            }
+                        }
+                        TvLog("spotify connect didn't work (" + (spDevResult < 0 ? "no answer from the PC's Spotify" : "no TV in the device list") + ") - driving the TV's Spotify instead");
+                    }
+                    // Spotify: straight to its Search page and type the words (the left rail always has "Search"), then the agent picks and plays the result
+                    if (app.Contains("spotify") && !Regex.IsMatch(what, "(?i)^(my )?(liked songs|my music|my playlist)$"))
+                    {
+                        bool onSearch = TvEye.FocusAndSelect("Search", 10);
+                        if (!onSearch) { TvEye.Keys("BACK"); Thread.Sleep(900); onSearch = TvEye.FocusAndSelect("Search", 10); }
+                        if (onSearch)
+                        {
+                            Thread.Sleep(1300);
+                            string tt = Regex.Replace(what, "[^A-Za-z0-9 ]", "").Trim().Replace(" ", "%s");
+                            if (tt.Length > 0) { TvEye.Shell("input text \"" + tt + "\"", 5000); Thread.Sleep(1800); }
+                            TvLog("spotify: opened Search and typed \"" + what + "\"");
+                        }
+                        else TvLog("spotify: couldn't reach Search by its text - the agent will find it");
+                    }
+                    string goal = "In the " + app + " app on the TV, " + (music ? "play \"" + what + "\" - search for it and start playing it (an artist = play the artist's top songs, a song = that exact song, a mood/genre = the first matching playlist)" :
+                                  "find \"" + what + "\" (use the app's Search) and play it") + ". If a \"Who's watching\" screen shows, pick " + Me.Name + " first.";
+                    bool okA = TvAgent(goal, 26);
+                    string pp; string ps = TvMediaState(out pp);
+                    TvLog("play " + what + " on " + app + ": " + (okA ? "agent done" : "agent failed") + ", TV reports " + ps + " (" + pp + ")");
+                    return;
+                }
                 Post(delegate
                 {
                     if (!r.StartsWith("OK")) Say("The TV didn't open it: " + r.Replace("ERR ", ""));
-                    else if (video) Say("Playing " + what + " on the TV");
+                    else if (video) { string vp; string vs = TvEye.Ready ? TvMediaState(out vp) : "UNKNOWN"; Say(vs == "PLAYING" || vs == "BUFFERING" || vs == "UNKNOWN" || vs == "NONE" ? "Playing " + what + " on the TV" : "I opened " + what + " on the TV - press OK if it didn't start"); }
                     else if (link.Contains("/channel/")) Say("Here's " + what + "'s channel on the TV");
                     else if (what.Length > 0) Say("I opened " + app + " on the TV. I can't see the TV's screen, so I can't pick the show there. Say put my PC on the TV and I'll play the exact thing from the PC");
                 });
@@ -21589,6 +22099,7 @@ Write-Output 'FILES OK'
                         File.WriteAllText(Path.Combine(dir, DateTime.Now.ToString("yyyy-MM-dd_HHmmss") + ".txt"), "TASK: " + task + "\r\n\r\n" + outS + "\r\n" + errS);
                     }
                     catch (Exception) { }
+                    if (result.Length == 0) JobFails.Add("Claude job", task, "ended with no answer");
                     if (result.Length == 0) { Post(delegate { Say(Regex.IsMatch(outS + errS, "(?i)credit|billing|api key|auth") ? "Claude couldn't start - it looks like an account or credit problem" : "Claude didn't finish that one"); }); return; }
                     Memory.AddLater("task", "[" + DateTime.Now.ToString("yyyy-MM-dd") + "] Claude Code job for " + Me.Name + ": " + task + " -> " + result);
                     if (result.StartsWith("DONE_VIDEO:"))
@@ -21605,11 +22116,12 @@ Write-Output 'FILES OK'
                         Post(delegate
                         {
                             devAskAt = Environment.TickCount;
+                            devAskCheck = delegate(string ans) { return Regex.IsMatch(ans, "(?i)^\\W*(yes|yeah|yep|yup|sure|approved?|go ahead|do it|go for it|bet|ok|okay|fine|no|nah|nope|don'?t|deny|cancel|skip it|not now)\\b") || Regex.Matches(ans, "[A-Za-z']+").Count <= 4; };
                             devAsk = delegate(string ans)
                             {
                                 bool yes = Regex.IsMatch(ans, "(?i)\\b(yes|yeah|yep|yup|sure|approved?|go ahead|do it|go for it|bet|ok|okay|fine)\\b") && !Regex.IsMatch(ans, "(?i)\\b(no|nah|nope|don'?t|deny|denied|cancel|stop|not)\\b");
                                 Log.Write("claude code: " + (yes ? "APPROVED" : "DENIED") + " by " + Me.Name + ": " + what);
-                                if (yes) ShowToast("Approved - carrying on"); else Say("Okay, I'll skip that part");
+                                if (yes) ShowToast("Approved - carrying on"); else { Say("Okay, I'll skip that part"); try { File.Delete(Path.Combine(Log.Dir, "teach-retry.txt")); } catch (Exception) { } }
                                 ClaudeHelp(yes ? "APPROVED by " + Me.Name + ": " + what + ". Do it now, then finish the job." : "DENIED by " + Me.Name + ": don't do that (" + what + "). Finish the rest without it.", sid);
                             };
                             Say("I need your approval: " + what + ". Should I?");
@@ -22002,14 +22514,24 @@ Write-Output 'FILES OK'
                 // on the show's page the Play / Resume button has the focus
                 if (myTitle != tvTitleGen) { Log.Write("tv title: a newer request took over - not pressing play"); return; }
                 if (link != null && !(key == "netflix" && open.Contains("/watch/"))) { Thread.Sleep(wasOpen ? 4000 : 6000); if (myTitle != tvTitleGen) return; Log.Write("tv title: play -> " + TvRun(ip + " key DPAD_CENTER", 10000)); }
+                // what's really on the TV now: playing, or still sitting on a page
+                {
+                    string tp = ""; string ts = "UNKNOWN";
+                    for (int w = 0; w < 8; w++) { Thread.Sleep(1000); string td0; ts = TvEye.Ready ? TvMediaStateOf(key, out tp, out td0) : "UNKNOWN"; if (ts == "PLAYING") break; }
+                    tvTitlePlaying = ts == "PLAYING" || ts == "BUFFERING";
+                    TvLog("title " + show + " on " + key + ": TV reports " + ts + " (" + tp + ")");
+                    // still not playing on a page we know: press OK once more (Play is the highlighted button)
+                    if (!tvTitlePlaying && (ts == "PAUSED" || ts == "STOPPED" || ts == "NONE") && TvEye.Ready && link != null && myTitle == tvTitleGen) { TvEye.Keys("DPAD_CENTER"); Thread.Sleep(3500); string td1; ts = TvMediaStateOf(key, out tp, out td1); tvTitlePlaying = ts == "PLAYING" || ts == "BUFFERING"; TvLog("title " + show + ": pressed OK again -> " + ts); }
+                }
                 Post(delegate
                 {
                     if (link == null) Say("I opened " + app + " on the TV, but I couldn't find " + show + " there");
-                    else if (wantsEp) Say(show + " is on the TV. It plays where you left off - picking an exact episode on the TV needs me to see its screen. Say set up TV vision and I'll walk you through it");
-                    else Say(show + " is on the TV");
+                    else if (wantsEp) Say(show + " is open on the TV - it plays where you left off; I couldn't pick the exact episode there");
+                    else Say(tvTitlePlaying ? show + " is playing on the TV" : show + " is open on the TV - press OK if it hasn't started");
                 });
             }) { IsBackground = true }.Start();
         }
+        volatile bool tvTitlePlaying; volatile bool musicToTv; volatile int spDevResult = -1; string musicTvName = ""; volatile string spTvSong = ""; int spTvUntil = -100000;
 
         // ===== the TV agent: looks at the TV (screenshot + the text on it) and presses remote buttons until the job's done
         volatile int tvAgentGen; string lastFront; bool tvAgentSuperseded; string lastTvSys = "", lastTvUser = "";
@@ -22059,12 +22581,134 @@ Write-Output 'FILES OK'
             Log.Write("tv open: " + what + " -> " + best);
             return !r.Contains("No activities");
         }
+        // what the TV is really playing: the app and PLAYING / PAUSED / ... from Android's media sessions (works even when screenshots are black)
+        // is the TV's screen on (debugging link)
+        static bool TvAwake() { try { return Regex.IsMatch(TvEye.Shell("\"dumpsys power | grep -m1 mWakefulness=\"", 5000), "Awake"); } catch (Exception) { return false; } }
+        static string TvMediaState(out string pkg) { string d; return TvMediaState(out pkg, out d); }
+        // the state of one app's player (e.g. "netflix") - Spotify paused in the background mustn't answer for Netflix
+        static string TvMediaStateOf(string want, out string pkg, out string desc)
+        {
+            pkg = ""; desc = "";
+            try
+            {
+                string x = TvEye.Shell("\"dumpsys media_session | grep -E 'package=|active=|state=PlaybackState|metadata:'\"", 6000);
+                string curPkg = ""; string st = "NONE"; bool mine = false;
+                foreach (string l0 in x.Split('\n'))
+                {
+                    string l = l0.Trim();
+                    if (l.StartsWith("package=")) { curPkg = l.Substring(8).Trim(); mine = curPkg.ToLowerInvariant().Contains(want.ToLowerInvariant()); }
+                    else if (mine && l.StartsWith("state=PlaybackState")) { Match m = Regex.Match(l, "state=([A-Z_]+)\\(\\d+\\)"); string s1 = m.Success ? m.Groups[1].Value : "UNKNOWN"; if (st != "PLAYING") { st = s1; pkg = curPkg; } }
+                    else if (mine && l.StartsWith("metadata:") && desc.Length == 0) { Match dm = Regex.Match(l, "description=(.*)$"); if (dm.Success) desc = Regex.Replace(dm.Groups[1].Value, ",\\s*null", "").Trim(); }
+                }
+                // some apps (Netflix) don't report play/pause - ask the TV's sound system whether that app is making sound right now
+                if (st == "NONE" || st == "UNKNOWN" || st == "STOPPED")
+                {
+                    Match um = Regex.Match(TvEye.Shell("pm list packages -U | grep -i " + Regex.Replace(want, "[^A-Za-z0-9.]", ""), 5000), "uid:(\\d+)");
+                    if (um.Success)
+                    {
+                        string au = TvEye.Shell("\"dumpsys audio | grep -E 'AudioPlaybackConfiguration.*u/pid:" + um.Groups[1].Value + "/'\"", 6000);
+                        if (au.Contains("state:started")) st = "PLAYING"; else if (au.Contains("state:paused")) st = "PAUSED";
+                    }
+                }
+                return st;
+            }
+            catch (Exception) { return "UNKNOWN"; }
+        }
+        // ... and what it is ("Join Me In Death, HIM, null" = title, artist, album)
+        static string TvMediaState(out string pkg, out string desc)
+        {
+            pkg = ""; desc = "";
+            try
+            {
+                string x = TvEye.Shell("\"dumpsys media_session | grep -E 'package=|active=|state=PlaybackState|metadata:'\"", 6000);
+                string curPkg = ""; bool act = false; string best = "NONE", curState = "";
+                foreach (string l0 in x.Split('\n'))
+                {
+                    string l = l0.Trim();
+                    if (l.StartsWith("package=")) { curPkg = l.Substring(8).Trim(); act = false; curState = ""; }
+                    else if (l.StartsWith("active=")) act = l.Contains("true");
+                    else if (l.StartsWith("state=PlaybackState") && act && !curPkg.Contains("bluetooth"))
+                    {
+                        Match m = Regex.Match(l, "state=([A-Z_]+)\\(\\d+\\)");
+                        curState = m.Success ? m.Groups[1].Value : "UNKNOWN";
+                        if (best != "PLAYING") { best = curState; pkg = curPkg; desc = ""; }
+                    }
+                    else if (l.StartsWith("metadata:") && curPkg == pkg && curState.Length > 0)
+                    {
+                        Match dm = Regex.Match(l, "description=(.*)$"); if (dm.Success) desc = Regex.Replace(dm.Groups[1].Value, ",\\s*null", "").Trim();
+                    }
+                }
+                return best;
+            }
+            catch (Exception) { return "UNKNOWN"; }
+        }
+        // does what's playing look like what he asked for? (any real word of it in the title/artist)
+        static bool TvMatches(string desc, string want)
+        {
+            string d = VoiceMatch.Key(desc ?? ""), w = VoiceMatch.Key(Regex.Replace(want ?? "", "(?i)\\b(play|some|the|my|songs?|music|by|on|spotify|tv|top|hits|latest|new|newest)\\b", " "));
+            foreach (string t in w.Split(' ')) if (t.Length >= 3 && d.Contains(t)) return true;
+            return false;
+        }
+        // a log just for the TV (every job: the goal, each move, and how it really ended) - Jarvis's TV lessons come from it
+        static void TvLog(string line)
+        {
+            Log.Write("tv: " + line);
+            if (line.StartsWith("GAVE UP") || line.StartsWith("FAILED") || line.StartsWith("RAN OUT")) tvFailWhy = line.Split('|')[0];
+            try { File.AppendAllText(Path.Combine(Log.Dir, "tv-log.txt"), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line + "\r\n"); } catch (Exception) { }
+        }
+        static string TvLessonsFile { get { return Path.Combine(Log.Dir, "tv-lessons.txt"); } }
+        static string TvLessons()
+        {
+            List<string> l = VoiceAi.Lines(TvLessonsFile); if (l.Count == 0) return "";
+            int from = Math.Max(0, l.Count - 15);
+            return "\nLESSONS FROM PAST TV JOBS (follow them):\n- " + string.Join("\n- ", l.GetRange(from, l.Count - from).ToArray());
+        }
+        // how each TV app works with the remote - Jarvis's playbook (the user's own notes can be added to tv-playbook.txt)
+        static string TvPlaybook(string goal)
+        {
+            string g = (goal ?? "").ToLowerInvariant(), o = "";
+            if (g.Contains("spotify")) o += "SPOTIFY: it KEEPS PLAYING the old song until you start a new one - so 'done' only when the now-playing title/artist matches what he asked. The left rail has Home / Search / Your Library (text you can see). If the words are already typed in the Search box, press DPAD_DOWN (maybe a few times) to get from the keyboard to the results, highlight the top result for what he asked (the artist card or the exact song) and DPAD_CENTER; on an artist or playlist page, the green Play button - DPAD_CENTER. ";
+            if (g.Contains("spotify")) o += "SPOTIFY on the TV: the left side has a menu (Home, Search, Library). Search: press DPAD_LEFT to reach the menu, go to the magnifying glass, DPAD_CENTER, then use type to put the words in, then DPAD_DOWN to the results. The TOP result (big card) is usually the right artist or song: highlight it and DPAD_CENTER; on an artist/playlist page press the big green Play button (DPAD_CENTER on it). A song is playing when the bottom bar shows its title with a pause icon. For 'play <artist>' play the artist (top result), for a song title play that exact song, for a mood ('something chill') search the mood and play the first playlist. ";
+            if (g.Contains("netflix")) o += "NETFLIX on the TV: screenshots are BLACK (Netflix blocks them) - use the text list and the playback state you are given. On a title page Play/Resume is already highlighted: DPAD_CENTER. Episodes: DPAD_DOWN from Play to the episodes row/season picker. ";
+            if (g.Contains("youtube")) o += "YOUTUBE on the TV: Search is the magnifying glass at the top of the left menu; type the words, DPAD_DOWN into results, DPAD_CENTER the first video. ";
+            if (g.Contains("disney")) o += "DISNEY+ on the TV: the highlighted button is the white filled one. ";
+            List<string> mine = VoiceAi.Lines(Path.Combine(Log.Dir, "tv-playbook.txt"));
+            if (mine.Count > 0) o += "HIS NOTES: " + string.Join(" ", mine.ToArray());
+            return o.Length > 0 ? "\nHOW THESE APPS WORK: " + o : "";
+        }
+        // after a TV job fails, the AI writes one short lesson about what to do differently; the next jobs read them
+        void TvLearn(string goal, List<string> moves, string why)
+        {
+            string mv = string.Join(" ", moves.ToArray()), g = goal, w = why;
+            new Thread(delegate()
+            {
+                try
+                {
+                    string l = VoiceAi.Text("You coach an assistant that drives a Google TV with remote buttons.",
+                        "Goal: " + g + "\nButtons it pressed: " + mv + "\nHow it ended: " + w + "\nWrite ONE short, specific lesson (max 30 words) for next time - what to press or look for in that app. No fluff. If there's nothing useful to learn, reply NONE.", 120);
+                    if (l == null || l.Trim().Length < 8 || l.Trim().ToUpperInvariant().StartsWith("NONE")) return;
+                    l = Regex.Replace(l.Trim(), "\\s+", " "); if (l.Length > 220) l = l.Substring(0, 220);
+                    File.AppendAllText(TvLessonsFile, l + "\r\n");
+                    List<string> all = VoiceAi.Lines(TvLessonsFile); if (all.Count > 60) File.WriteAllLines(TvLessonsFile, all.GetRange(all.Count - 60, 60).ToArray());
+                    Log.Write("lesson (tv): " + l); try { Memory.Add("lesson", "On the TV: " + l); } catch (Exception) { }
+                }
+                catch (Exception) { }
+            }) { IsBackground = true }.Start();
+        }
         bool TvAgent(string goal, int maxSteps) { return TvAgent(goal, maxSteps, false); }
         bool TvAgent(string goal, int maxSteps, bool quiet)
         {
+            int before = tvAgentGen; tvFailWhy = "";
+            bool ok = TvAgentMoves(goal, maxSteps, quiet);
+            if (!ok && TvEye.Ready && tvAgentGen == before + 1) JobFails.Add("TV", goal, tvFailWhy.Length > 0 ? tvFailWhy : "the TV agent couldn't carry on");   // not when a newer job took over
+            return ok;
+        }
+        static volatile string tvFailWhy = "";
+        bool TvAgentMoves(string goal, int maxSteps, bool quiet)
+        {
             if (!TvEye.Ready) return false;
             int myGen = ++tvAgentGen; tvAgentSuperseded = false;
-            List<string> done = new List<string>();
+            List<string> done = new List<string>(); int notPlayingTries = 0; string startDesc = "";
             for (int step = 0; step < maxSteps; step++)
             {
                 if (myGen != tvAgentGen) { Log.Write("tv agent: stopped - a newer TV job took over"); tvAgentSuperseded = true; return false; }
@@ -22074,6 +22718,8 @@ Write-Output 'FILES OK'
                 StringBuilder sb = new StringBuilder();
                 foreach (TvEye.Node n in ui) if (n.Text.Length > 0 && n.Text.Length < 90) sb.Append(n.Focused ? "[HIGHLIGHTED] " : "").Append(n.Text).Append(" @").Append(n.Box.X).Append(",").Append(n.Box.Y).Append("\n");
                 string shot = TvEye.ShotJpeg();
+                string playPkg, playDesc; string playState = TvMediaState(out playPkg, out playDesc);
+                if (step == 0) { TvLog("JOB: " + goal + (playDesc.Length > 0 ? " (was playing: " + playDesc + ")" : "")); startDesc = playDesc; }
                 string r = VoiceAi.Look(lastTvSys = "You are " + Bot.Name + " driving " + Me.Name + "'s Google TV with its remote. You see a screenshot (may be black inside video players - then rely on the text list) and the text on screen with positions; the item marked [HIGHLIGHTED] has the focus. " +
                     "Reply with ONLY JSON: {\"open\":\"\", \"keys\":[...], \"type\":\"\", \"done\":false, \"say\":\"\"}. keys = 1-6 of DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, DPAD_CENTER, BACK, MEDIA_PLAY_PAUSE, in order. " +
                     "open = jump straight to an app or settings page instead of walking menus (e.g. \"wifi\", \"bluetooth\", \"display\", \"sound\", \"settings\", \"home\", \"inputs\", \"netflix\", \"youtube\", \"disney\", \"spotify\") - ALWAYS use it first when the goal is a different app or any TV setting. " +
@@ -22083,7 +22729,7 @@ Write-Output 'FILES OK'
                     "NEVER switch the TV's Wi-Fi off, forget a network, turn off network standby, or press OK on a Wi-Fi on/off toggle - Jarvis controls the TV over Wi-Fi and would be cut off. Opening a settings page to SHOW " + Me.Name + " is done as soon as it's open: press nothing more. " +
                     "say must be ONE short plain sentence for " + Me.Name + " (e.g. \"Spider-Man 3 is playing.\") - never talk about screenshots, text or what you can or can't read. " +
                     "Move step by step and check the result next turn. Set done true (keys empty) once the goal is reached (e.g. the right episode is playing), with say = a short spoken line. If it's impossible, done true and say why.",
-                    lastTvUser = "Goal: " + goal + "\nStep " + (step + 1) + ". Keys pressed so far: " + string.Join(", ", done.ToArray()) + "\nText on screen:\n" + (sb.Length > 0 ? sb.ToString() : "(none readable)"), shot, 1200);
+                    lastTvUser = "Goal: " + goal + TvPlaybook(goal + " " + lastFront) + TvLessons() + "\nStep " + (step + 1) + ". Keys pressed so far: " + string.Join(", ", done.ToArray()) + "\nApp in front: " + lastFront + ". The TV reports playback: " + playState + (playPkg.Length > 0 ? " (" + playPkg + ")" : "") + (playDesc.Length > 0 ? " - now playing: " + playDesc + (playDesc == startDesc && step > 0 ? " (STILL the same thing that was playing before you started - not done yet)" : "") : "") + "\nText on screen:\n" + (sb.Length > 0 ? sb.ToString() : "(none readable)"), shot, 1200);
                 if (r != null && VoiceAi.LastBrain != "claude" && !Regex.IsMatch(r, "\"(keys|done|open|type)\"\\s*:"))
                 {
                     Log.Write("tv agent: " + VoiceAi.LastBrain + "'s answer wasn't a usable move - asking Claude for this step");
@@ -22103,8 +22749,34 @@ Write-Output 'FILES OK'
                 if (ks.Count == 0 && !fin && typ.Length == 0) { Log.Write("tv agent: no move - " + (shot == null ? "screen is hidden (protected app), " : "") + "answer: " + (r.Length > 160 ? r.Substring(0, 160) : r)); if (shot == null && sb.Length == 0) { Log.Write("tv agent: can't see this screen - stopping"); return false; } }
                 if (ks.Contains("DPAD_CENTER") && TvOnNetworkPage() && !Regex.IsMatch(goal, "(?i)connect to|join|password|switch .*network|change .*wi-?fi")) { Log.Write("tv agent: OK blocked on the network page"); ks.Clear(); fin = true; say = "Your TV's Wi-Fi settings are open."; }
                 if (ks.Count > 0) { foreach (string k in ks) { TvEye.Keys(k); Thread.Sleep(150); } done.AddRange(ks); Thread.Sleep(ks.Contains("DPAD_CENTER") || ks.Contains("BACK") ? 1200 : 450); }
-                if (fin) { if (say.Length > 0) { string s2 = say; Post(delegate { Say(s2); }); } return !Regex.IsMatch(say, "(?i)can't|couldn't|isn't|not available|doesn't"); }
+                if (fin)
+                {
+                    bool gaveUp = Regex.IsMatch(say, "(?i)can't|couldn't|isn't|not available|doesn't");
+                    // a "play" job is only done when the TV itself says something's playing
+                    if (!gaveUp && Regex.IsMatch(goal, "(?i)\\bplay|put on|start\\b") && !Regex.IsMatch(goal, "(?i)pause|stop"))
+                    {
+                        Thread.Sleep(1500); string pp, pd; string ps = TvMediaState(out pp, out pd);
+                        string wantT = Regex.Match(goal, "\"([^\"]{2,80})\"").Groups[1].Value;
+                        bool mood = Regex.IsMatch(wantT, "(?i)chill|vibe|something|mood|relax|sad|happy|hype|party|sleep|study|lofi|playlist|liked songs|my music");
+                        bool same = pd.Length > 0 && pd == startDesc && startDesc.Length > 0;
+                        bool wrong = pd.Length > 0 && wantT.Length > 0 && !mood && !TvMatches(pd, wantT);
+                        if ((ps != "PLAYING" && ps != "BUFFERING" || same || wrong) && notPlayingTries < 3)
+                        {
+                            notPlayingTries++; TvLog("said done but the TV reports " + ps + (pd.Length > 0 ? " - " + pd : "") + (same ? " (unchanged)" : wrong ? " (not what he asked for)" : "") + " - keep going");
+                            done.Add("(you said done, but the TV reports " + ps + (pd.Length > 0 ? ", playing: " + pd : "") + (same ? " - that's the SAME thing that was already playing before you started" : wrong ? " - that is NOT \"" + wantT + "\"" : " - nothing is playing yet") + ". Search for it and play it, then check again)");
+                            continue;
+                        }
+                        if (same || wrong) { TvLog("FAILED (wrong thing playing: " + pd + "): " + goal); TvLearn(goal, done, "said done but the TV was playing " + pd); if (!quiet) Post(delegate { Say("I couldn't get it to play on the TV - it's still playing " + pd); }); return false; }
+                        if (ps != "PLAYING" && ps != "BUFFERING") { TvLog("FAILED (nothing playing): " + goal); TvLearn(goal, done, "it never started playing"); if (!quiet) Post(delegate { Say("I got close, but it's not playing on the TV - press OK on the remote"); }); return false; }
+                    }
+                    TvLog((gaveUp ? "GAVE UP: " : "DONE: ") + say + " | moves: " + string.Join(" ", done.ToArray()));
+                    if (gaveUp) TvLearn(goal, done, say);
+                    if (say.Length > 0) { string s2 = say; Post(delegate { Say(s2); }); }
+                    return !gaveUp;
+                }
             }
+            TvLog("RAN OUT OF MOVES: " + goal + " | moves: " + string.Join(" ", done.ToArray()));
+            TvLearn(goal, done, "ran out of moves");
             if (!quiet && myGen == tvAgentGen) Post(delegate { Say("I couldn't finish that on the TV"); });
             return false;
         }
@@ -22719,8 +23391,10 @@ Write-Output 'FILES OK'
                 if (Environment.TickCount - bornAt < 10000) return;    // let everything start first
                 File.Delete(f); teachChecked = true;
                 string cmd = p[1].Trim();
+                // only a real request gets redone - not a complaint ("this is still broken...")
+                if (!Regex.IsMatch(cmd, "(?i)^(please |can you |could you )?(open|play|put|turn|search|go|show|close|switch|watch|set|pause|skip|find|make|change|start|launch|move|bring|type|look)\\b")) { Log.Write("teach: updated - \"" + cmd + "\" wasn't a request, nothing to redo"); return; }
                 Log.Write("teach: updated - redoing \"" + cmd + "\"");
-                Say("I'm updated and I learned it. Watch");
+                Say("I'm updated - trying that again");
                 System.Windows.Forms.Timer rt = new System.Windows.Forms.Timer(); rt.Interval = 2500;
                 rt.Tick += delegate { rt.Stop(); rt.Dispose(); CommandHeard(cmd); };
                 rt.Start();
@@ -22931,7 +23605,7 @@ Write-Output 'FILES OK'
                 }
             }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
         }
-        string tvLastApp = "";
+        string tvLastApp = ""; volatile bool tvOnPc;
         static readonly Regex TvKeepApps = new Regex("^(com\\.spotify\\.tv\\.android|com\\.gathin\\.tvhome|com\\.google\\.android\\.apps\\.tv\\.launcherx|com\\.tcl\\.tv|com\\.tcl\\.tvinput|com\\.android\\.systemui|com\\.google\\.android\\.inputmethod\\.latin|com\\.google\\.android\\.tungsten\\.setupwraith|android)$");
         void TvCloseLastApp()
         {
@@ -23780,7 +24454,7 @@ Write-Output 'FILES OK'
                     // it moved home aside but couldn't do anything (no AI, stopped at once): home comes back instead of leaving the desktop up
                     if (movedAside && done.Count == 0 && !taskBusy) Post(delegate { if (ctl.Mode == 5) { ShowMenu(); Log.Write("agent: nothing done - back home"); } });
                     if (done.Count > 0 && jarvisSettingsAt != 0) Post(delegate { CloseJarvisSettings(); });
-                    agentBusy = false; agentThen = null; lastAgent = goal + " - you did: " + string.Join("; ", done.ToArray()); lastAgentAt = Environment.TickCount;
+                    agentBusy = false; agentEndAt = Environment.TickCount; agentThen = null; lastAgent = goal + " - you did: " + string.Join("; ", done.ToArray()); lastAgentAt = Environment.TickCount;
                     if (done.Count >= 3) { string hg = goal, hh = string.Join("\n", done.ToArray()); new Thread(delegate() { VoiceAi.Reflect(hg, hh); }) { IsBackground = true }.Start(); }      // learn from how it went
                 }
             }) { IsBackground = true }.Start();
@@ -23899,6 +24573,8 @@ Write-Output 'FILES OK'
                 "|^what did you (learn|study|upgrade|change)( (last night|today|yesterday|overnight))?$|^what'?s new (with you|in you)$" +
                 "|^(cancel|stop|abort)( the)? (shut ?down|restart|power off)$|^(?:please |can you |could you )?(restart|reboot|shut down|shutdown|turn off|power off)(?: the| my)? (?:pc|computer)( in .+)?$" +
                 "|^(what|which) (brains?|ai|a i)( are you| do you)? (using|use|have|running( on)?)$|^what('?s| is) your brain$")) return true;
+            if (Regex.IsMatch(t, JobFails.Ask)) return true;
+            if (Regex.IsMatch(t, "^(what|which)( new)? (things?|tools?|skills?|apps?|stuff|packages?) (did|have) you (download|install|get)(ed)?( today| tonight| last night| lately| recently| for yourself)?$|^what did you (download|install)( today| tonight| last night| lately| recently)?$")) return true;
             // anything about the TV itself goes to the AI (it knows the tv action); a follow-up right after a TV command does too
             if (Regex.IsMatch(t, "\\b(tv|television|telly)\\b") && !Regex.IsMatch(t, "\\btv hub\\b")) return false;
             if (VoiceAi.LastDevice == "tv" && Environment.TickCount - tvAt < 120000 && Regex.IsMatch(t, "^(more|louder|quieter|turn it (up|down)|up|down|mute|unmute|go back|back|home|pause|play)\\b")) return false;
@@ -23991,6 +24667,7 @@ Write-Output 'FILES OK'
         void CallIfNoAnswer(string question)
         {
             if (!Phone.Ready || Settings.Get("phonecalls", "on") == "off") return;
+            { DateTime ct; if (DateTime.TryParse(Settings.Get("calltrial", ""), out ct) && DateTime.Now - ct < TimeSpan.FromDays(7)) return; }   // trial Twilio can't call - don't keep trying
             int my = ++askSeq; int heardBefore = hudHeardAt;
             int wait = 1000 * Math.Max(20, Math.Min(600, int.Parse(Settings.Get("phonecallwait", "60"))));
             new Thread(delegate()
@@ -24028,6 +24705,44 @@ Write-Output 'FILES OK'
         }
         // everything Jarvis says, with the time - so his memory keeps what really happened
         static readonly List<KeyValuePair<int, string>> saidLog = new List<KeyValuePair<int, string>>();
+        // removes runs of 3+ words that match what Jarvis just said (loosely: "MyFlixers" = "MyFlixerz")
+        static string EchoStrip(string heard, string said)
+        {
+            if (string.IsNullOrEmpty(heard) || string.IsNullOrEmpty(said)) return heard;
+            string[] hw = heard.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            Func<string, string> norm = delegate(string w) { return Regex.Replace(w.ToLowerInvariant(), "[^a-z0-9]", ""); };
+            List<string> sw = new List<string>(); foreach (string w in said.Split(new char[] { ' ', '\t', '\n' }, StringSplitOptions.RemoveEmptyEntries)) { string n = norm(w); if (n.Length > 0) sw.Add(n); }
+            string[] hn = new string[hw.Length]; for (int i = 0; i < hw.Length; i++) hn[i] = norm(hw[i]);
+            Func<string, string, bool> same = delegate(string a, string b)
+            {
+                if (a == b) return true;
+                if (a.Length >= 5 && b.Length >= 5 && a.Substring(0, 5) == b.Substring(0, 5)) return true;
+                if (a.Length >= 4 && b.Length >= 4 && Math.Abs(a.Length - b.Length) <= 1) { int d = 0; for (int i = 0; i < Math.Min(a.Length, b.Length); i++) if (a[i] != b[i]) d++; return d + Math.Abs(a.Length - b.Length) <= 1; }
+                return false;
+            };
+            bool[] drop = new bool[hw.Length];
+            for (int i = 0; i < hw.Length; i++)
+            {
+                if (hn[i].Length == 0) continue;
+                int best = 0; bool bestLong = false;
+                for (int j = 0; j < sw.Count; j++)
+                {
+                    int k = 0, ii = i; bool lng = false;
+                    while (ii < hw.Length && j + k < sw.Count)
+                    {
+                        if (hn[ii].Length == 0) { ii++; continue; }
+                        if (!same(hn[ii], sw[j + k])) break;
+                        if (hn[ii].Length >= 5) lng = true;
+                        ii++; k++;
+                    }
+                    if (k > best) { best = k; bestLong = lng; }
+                }
+                if (best >= 4 || (best == 3 && bestLong)) { int c = 0, ii = i; while (ii < hw.Length && c < best) { if (hn[ii].Length > 0) c++; drop[ii] = true; ii++; } i = ii - 1; }
+            }
+            StringBuilder o = new StringBuilder(); bool any = false;
+            for (int i = 0; i < hw.Length; i++) { if (drop[i]) { any = true; continue; } if (o.Length > 0) o.Append(' '); o.Append(hw[i]); }
+            return any ? o.ToString().Trim(' ', ',', '.', '?', '!') : heard;
+        }
         static void NoteSaid(string s) { lock (saidLog) { saidLog.Add(new KeyValuePair<int, string>(Environment.TickCount, s)); while (saidLog.Count > 40) saidLog.RemoveAt(0); } }
         static string SaidSince(int t)
         {
@@ -24054,7 +24769,7 @@ Write-Output 'FILES OK'
             try { if (chat != null && !chat.IsDisposed && chat.Visible) chat.Add("Jarvis", s); } catch (Exception) { }
             if (PhoneActive)
             {
-                PhoneSay(s); phoneUntil = Environment.TickCount + 180000; VoiceAi.PhoneUntil = phoneUntil;
+                PhoneSay(s);
                 lock (stepLk) if (stepOut != null) stepOut.Add(s);
                 aiThinking = false; return;
             }
@@ -24076,7 +24791,7 @@ Write-Output 'FILES OK'
             }
         }
         // Jarvis asked you something ("After he ended up where?"): it listens for your answer - no "Jarvis" needed
-        bool followUp, heardInFollow; int convoAt = -100000, convoTurns;
+        bool followUp, heardInFollow; int convoAt = -100000, convoTurns; Func<string, bool> devAskCheck;
         // conversation mode: right after you talked to it, it listens for your next command without "Jarvis" -
         // not while a movie / video plays (it would hear the movie) and never in a game
         // conversation mode (touchpad): Jarvis keeps listening and answering - no "Jarvis" needed - until the touchpad is pressed again
@@ -24102,7 +24817,7 @@ Write-Output 'FILES OK'
                 {
                     if (!talkLock) { talkTimer.Stop(); return; }
                     int now = Environment.TickCount;
-                    if (Tts.EndsAt - now > 0 || whisperBusy || voiceCmd || aiThinking || taskBusy || agentBusy) { talkIdleFrom = now; return; }
+                    if (scriptOn || Tts.EndsAt - now > 0 || whisperBusy || voiceCmd || aiThinking || taskBusy || agentBusy) { talkIdleFrom = now; return; }
                     if (now - Math.Max(talkIdleFrom, convoAt) < 10000) return;
                     talkLock = false; followUp = false; convoAt = -100000; talkTimer.Stop();
                     Log.Write("conversation mode: off (10 s of quiet)");
@@ -24430,7 +25145,13 @@ Write-Output 'FILES OK'
             {
                 string words = Regex.Match(raw, "(?i)(?:type|write|enter)\\s+(.+)$").Groups[1].Value.Trim().TrimEnd('.');
                 if (words.Length == 0) words = m.Groups[1].Value;
-                if (ctl.Mode == 2) { FocusAppNow(); output.Type(words); Say("Typed: " + words); }
+                if (osk != null && osk.Visible && !oskSearch)
+                {
+                    FocusAppNow(); Thread.Sleep(120);
+                    osk.Model.Text.Append(words); if (osk.Model.Text.Length > 300) osk.Model.Text.Remove(0, osk.Model.Text.Length - 300);
+                    osk.Model.Out.Type(words); osk.Redraw(); Say("Typed: " + words);
+                }
+                else if (ctl.Mode == 2) { FocusAppNow(); output.Type(words); Say("Typed: " + words); }
                 else if (ctl.Mode == 5) { output.Type(words); Say("Typed: " + words); }
                 else { lastQuery = words; searchOut.Query.Length = 0; searchOut.Query.Append(words); RunSearch(); }
                 return;
@@ -24684,7 +25405,7 @@ Write-Output 'FILES OK'
             if (show.Length < 2) show = q;
             playArg = show != q ? q : null;
             SearchFor(show);
-            if (si < 0 || SearchUrl(services[si].Domain, "x") == null) { ShowMenuIfNeeded(); searchOut.Query.Length = 0; searchOut.Query.Append(lastQuery); RunSearch(); return; }
+            if (si < 0 || SearchUrl(services[si].Domain, "x") == null) { ShowMenuIfNeeded(); searchOut.Query.Length = 0; searchOut.Query.Append(lastQuery); RunSearch(); Say("I couldn't start " + q + " directly - pick the app to watch it on"); return; }
             if (gameMode) { GameHome(); }
             // a season / episode outside Netflix (which has its own picker): open the search, then Jarvis's screen control
             // picks the show, the season and the exact episode on whatever layout the site has
@@ -24830,6 +25551,7 @@ Write-Output 'FILES OK'
             else MusicLog("asked", q, "");
             int si = -1; for (int i = 0; i < services.Count; i++) if ((services[i].Domain ?? "").Contains("spotify")) si = i;
             musicAskedAt = Environment.TickCount; musicAsked = label; musicQ = q; musicRetried = false;
+            if (musicToTv) { q += "||device=" + (musicTvName.Length > 0 ? musicTvName : "tv"); spTvUntil = Environment.TickCount + 40000; if (!MusicCmd.Listening && si >= 0) SpotifyHidden(si, true); MusicCmd.Push(q); return; }
             if (MusicCmd.Listening) { MusicCmd.Push(q); Say("Finding " + label + " on Spotify..."); return; }
             if (si < 0) { Say("Add Spotify to Klyne first  -  Then I can play anything"); return; }
             MusicCmd.Push(q);
@@ -25168,6 +25890,13 @@ Write-Output 'FILES OK'
                     if ((na == "search" && nt.Length > 0 && (nt.Contains(ot) || ot.Contains(nt))) || (na == "play_music" && ot.Contains("spotify")) || (na == "web_search" && Regex.IsMatch(ot, "chrome|google|browser")))
                         steps.RemoveAt(k);
                 }
+                // a show/song for the TV never flips the TV's input (HDMI) unless he said so - the apps live on the TV itself
+                {
+                    bool tvMedia = false; foreach (string x in steps) if (Regex.IsMatch(VoiceAi.Field(x, "action").ToLowerInvariant(), "^(tv_play|tv_title)$")) tvMedia = true;
+                    if (tvMedia && !Regex.IsMatch(lastVoiceText, "(?i)\\b(hdmi|input|source|pc|computer|ps5|xbox|switch|console)\\b"))
+                        for (int k = steps.Count - 1; k >= 0; k--)
+                            if (VoiceAi.Field(steps[k], "action").ToLowerInvariant() == "tv" && Regex.IsMatch(VoiceAi.Field(steps[k], "target"), "(?i)^(input|hdmi)$")) { Log.Write("voice ai: dropped the HDMI switch - he asked for a show/song in a TV app"); steps.RemoveAt(k); }
+                }
                 // steps after a screen task wait until it's finished ("find a wallpaper, download it" -> then "set it")
                 int si = -1; for (int k = 0; k < steps.Count; k++) if (VoiceAi.Field(steps[k], "action").ToLowerInvariant() == "screen") { si = k; break; }
                 if (si >= 0 && si < steps.Count - 1) { agentThen = steps.GetRange(si + 1, steps.Count - si - 1); steps = steps.GetRange(0, si + 1); }
@@ -25175,6 +25904,20 @@ Write-Output 'FILES OK'
                 {
                     bool hasAnswer = false; foreach (string x in steps) if (VoiceAi.Field(x, "action").ToLowerInvariant() == "answer") hasAnswer = true;
                     if (hasAnswer) for (int k = steps.Count - 1; k >= 0; k--) if (VoiceAi.Field(steps[k], "action").ToLowerInvariant() == "say") { Log.Write("voice ai: dropped the second line \"" + VoiceAi.Field(steps[k], "query") + "\" (one reply only)"); steps.RemoveAt(k); }
+                }
+                // a lookup answers for itself (email, weather, web, a look at the screen): the AI's own line can't know the result yet
+                if (steps.Count > 1 && VoiceAi.Field(steps[steps.Count - 1], "action").ToLowerInvariant() == "say")
+                {
+                    bool lookup = false; foreach (string x in steps) if (Regex.IsMatch(VoiceAi.Field(x, "action").ToLowerInvariant(), "^(check_email|web_answer|weather|look|time|timers|status|pc_task|fix_pc)$")) lookup = true;
+                    string ls = VoiceAi.Field(steps[steps.Count - 1], "query");
+                    if (lookup && Regex.IsMatch(ls, "\\d|you'?ve got|there'?s|it'?s (going to|gonna)|looks like|degrees|unread|saved")) { Log.Write("voice ai: dropped \"" + ls + "\" - it guessed the answer before looking"); steps.RemoveAt(steps.Count - 1); }
+                }
+                // never claim something is playing before it is: a watch/search step can end on a picker, not a movie
+                if (steps.Count > 1 && VoiceAi.Field(steps[steps.Count - 1], "action").ToLowerInvariant() == "say" &&
+                    Regex.IsMatch(VoiceAi.Field(steps[steps.Count - 1], "query"), "(?i)\\b(is (now )?(starting|playing|on|loaded( up)?|up)|now playing|started|it'?s (playing|up|loaded|on)|loaded (it )?up|pulled (it )?up|powered (it )?up|fired (it )?up|turned (it )?on|enjoy (the|your)|putting it on now|here it is)\\b"))
+                {
+                    bool media = false; foreach (string x in steps) if (Regex.IsMatch(VoiceAi.Field(x, "action").ToLowerInvariant(), "^(watch|tv_title|tv_play|tv|play_first|search|play_music)$")) media = true;
+                    if (media) { Log.Write("voice ai: dropped \"" + VoiceAi.Field(steps[steps.Count - 1], "query") + "\" - it isn't playing yet, the steps say what really happens"); steps.RemoveAt(steps.Count - 1); }
                 }
                 if (steps.Count > 1 && VoiceAi.Field(steps[steps.Count - 1], "action").ToLowerInvariant() == "say")
                 {
@@ -25205,7 +25948,7 @@ Write-Output 'FILES OK'
             return RunStep(plan);
         }
 
-        int planQuietUntil = -1000000;
+        int planQuietUntil = -1000000; string lastVoiceText = "";
         bool RunStep(string plan)
         {
             string act = VoiceAi.Field(plan, "action").ToLowerInvariant(), target = VoiceAi.Field(plan, "target"), q = VoiceAi.Field(plan, "query");
@@ -25233,6 +25976,13 @@ Write-Output 'FILES OK'
                 case "back": AppBack(); return true;
                 case "pick": if (q.Length > 0) { PickOnScreen(q); return true; } return false;
                 case "timer": { int sec = 0; int.TryParse(VoiceAi.Field(plan, "count"), out sec); if (sec <= 0) return false; AddReminder(DateTime.Now.AddSeconds(sec), q.Length > 0 ? q : "Timer", "timer"); Say("Timer set for " + Dur(sec)); return true; }
+                case "later": case "do_later":
+                {
+                    DateTime when; string cnt = VoiceAi.Field(plan, "count");
+                    Match rm = Regex.Match(target ?? "", "(?i)(\\d+)\\s*(min|minute|hour|hr)"); if (rm.Success) cnt = (int.Parse(rm.Groups[1].Value) * (Regex.IsMatch(rm.Groups[2].Value, "(?i)h") ? 60 : 1)).ToString();
+                    else if (Regex.IsMatch(target ?? "", "\\d")) cnt = "";          // a clock time ("23:00") wins over the AI's default count of 1
+                    q = q.Replace("_", " ").Trim();
+                    if (q.Length < 3 || !WhenOf(target, cnt, out when)) return false; AddReminder(when, q, "do"); Say("Got it - " + Friendly(when) + " I'll do this: " + Regex.Replace(q, "(?i)\\bmy\\b", "your")); return true; }
                 case "remind": { DateTime when; if (!WhenOf(target, VoiceAi.Field(plan, "count"), out when)) return false; AddReminder(when, q.Length > 0 ? q : "Reminder", "reminder"); Say("I'll remind you " + Friendly(when)); return true; }
                 case "alarm": { DateTime when; if (!WhenOf(target.Length > 0 ? target : q, "", out when)) return false; AddReminder(when, "Alarm", "alarm"); Say("Alarm set for " + Friendly(when)); return true; }
                 case "cancel_timers": { int cn = CancelReminders(q); Say(cn > 0 ? "Cancelled " + cn : "Nothing was set"); return true; }
@@ -25281,6 +26031,21 @@ Write-Output 'FILES OK'
                         return true;
                     }
                 case "tv_play":
+                    // the TV is showing the PC right now: "put it on my TV" means play it on the PC (what's on the TV) - switching the TV
+                    // to its own app would take the PC away. Only "the TV's app" / "the TV itself" uses the TV's apps then.
+                    if (tvOnPc && tvLastApp == "com.tcl.tv" && !Regex.IsMatch(lastHeard ?? "", "(?i)\\b(tv'?s (own )?app|tv app|on the tv itself|not (on )?(the|my) (pc|computer)|switch (the tv )?off (the )?(pc|computer))\\b"))
+                    {
+                        int si = target.Length > 0 ? VoiceMatch.Service(services, target, 60) : -1;
+                        string title = q.Trim();
+                        if (title.Length == 0 || Regex.IsMatch(title, "(?i)^\\s*(disney\\s*(\\+|plus)?|netflix|hbo( max)?|max|hulu|prime( video)?|peacock|paramount\\s*(\\+|plus)?|youtube)?\\s*$"))
+                        { Match tm2 = Regex.Match(lastHeard ?? "", "(?i)\\b(?:put on|play|watch|start|throw on|pull up|show me)\\s+(.+?)(?:\\s+(?:on|in)\\s+(?:my\\s+|the\\s+)?(?:tv|pc|computer|disney|netflix|hbo|max|hulu|prime|peacock|paramount)\\b.*)?$"); if (tm2.Success) title = tm2.Groups[1].Value.Trim(); }
+                        if (title.Length > 0)
+                        {
+                            Log.Write("tv_play: the TV is showing the PC - playing \"" + title + "\" on the PC instead of the TV's own app");
+                            WatchNow(title, si); return true;
+                        }
+                    }
+                    tvOnPc = false;
                     // the TV only: nothing opens on the PC (the user asked for that)
                     if (Regex.IsMatch(q, "(?i)^\\s*(disney\\s*(\\+|plus)?|netflix|hbo( max)?|max|hulu|prime( video)?|amazon prime|peacock|paramount\\s*(\\+|plus)?|youtube)?\\s*$"))
                     {
@@ -25302,7 +26067,14 @@ Write-Output 'FILES OK'
                 case "show_work": ShowJobWork(); return true;
                 case "edit_video": EditVideo(q.Length > 0 ? q : lastHeard); return true;
                 case "tiktok_upload": case "post_tiktok": UploadTikTok(q); return true;
-                case "make_anime": case "anime": MakeAnime(q.Length > 0 ? q : lastHeard); return true;
+                case "make_anime": case "anime":
+                    {
+                        string mq = q.Length > 0 ? q : lastHeard;
+                        // he writes the script with Jarvis first - unless he says "just make it", or it's one of the ideas from the list
+                        if (Regex.IsMatch(mq + " " + lastHeard, "(?i)just make it|no script|surprise me|you pick|one of my ideas|the (first|second|third|top|best) idea|idea from before|use this script")) MakeAnime(mq);
+                        else ScriptStart(mq);
+                        return true;
+                    }
                 case "live": case "go_live": StartLive(Regex.IsMatch(lastHeard, "(?i)\\blive\\b|real ?time") ? "" : lastHeard); return true;
                 case "watch_learn": case "watch_and_learn": WatchAndLearn(q); return true;
                 case "pair_phone": case "phone_app": PhoneCommand("pair my phone"); return true;
@@ -26467,6 +27239,43 @@ Write-Output 'FILES OK'
             int on = 0; foreach (string[] f in l) if (f[2] != "Offline") on++;
             dFriends = l; dFriendsAt = Environment.TickCount; dLogin = false;
             if (view.FriendsOnline != on) { view.FriendsOnline = on; InvalidateFriends(); }
+        }
+        // Chrome remembers where its last window was - and the hidden Discord page lives off-screen at -4000,-4000, so a NEW Chrome window
+        // (a search, a site, clicking Chrome on the taskbar) could open out there, invisible. Any real Chrome window that's off every screen
+        // is brought onto the screen, full size, in front - within 2 seconds.
+        void OffscreenRescue()
+        {
+            new Thread(delegate()
+            {
+                while (true)
+                {
+                    Thread.Sleep(2000);
+                    try
+                    {
+                        if (gameMode) continue;
+                        Screen[] all = Screen.AllScreens;
+                        foreach (IntPtr h in Win.ChromeWindows())
+                        {
+                            if (h == dWebWnd || h == mWebWnd || !Win.IsWindowVisible(h) || Win.IsIconic(h)) continue;
+                            string t = Win.TitleOf(h);
+                            if (Regex.IsMatch(t, "^(\\(\\d+\\) )?Discord \\| |Gmail|mail\\.google|Inbox \\(|Spotify|Web Player")) continue;     // the hidden pages Klyne reads, and background Spotify
+                            Win.RECT r; if (!Win.GetWindowRect(h, out r)) continue;
+                            Rectangle wr = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                            bool seen = false; foreach (Screen sc in all) { Rectangle x = Rectangle.Intersect(sc.Bounds, wr); if (x.Width > 80 && x.Height > 80) { seen = true; break; } }
+                            if (seen) continue;
+                            IntPtr hh = h; string tt = t;
+                            Post(delegate
+                            {
+                                Rectangle b = scr;
+                                Win.SetWindowPos(hh, IntPtr.Zero, b.X + 40, b.Y + 40, Math.Max(800, b.Width - 80), Math.Max(600, b.Height - 80), 0x0004 | 0x0040);
+                                Win.ShowWindow(hh, 3); Win.Force(hh);
+                                Log.Write("chrome: \"" + tt + "\" was off-screen - brought it onto the screen");
+                            });
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
         }
         // the hidden Discord page Klyne reads the friends list from (never during a game)
         void DiscordWeb(bool showForSignIn)
